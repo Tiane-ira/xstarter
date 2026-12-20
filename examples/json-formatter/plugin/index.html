@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>JSON Formatter — xstarter Plugin</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: light-dark(#ffffff, #14151a);
+        --panel: light-dark(#f6f7f9, #1c1e26);
+        --border: light-dark(#e5e7eb, #2a2d3a);
+        --text: light-dark(#111827, #f3f4f6);
+        --muted: light-dark(#6b7280, #9ca3af);
+        --accent: light-dark(#4f46e5, #818cf8);
+        --danger: light-dark(#dc2626, #f87171);
+        --ok: light-dark(#15803d, #4ade80);
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: 'Segoe UI', system-ui, sans-serif;
+        font-size: 13px;
+      }
+      .app {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        padding: 12px 14px;
+        gap: 10px;
+      }
+      .toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .group { display: flex; align-items: center; gap: 6px; }
+      button, select {
+        padding: 6px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+        font-size: 12.5px;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        color: #fff;
+        border-color: transparent;
+      }
+      textarea {
+        flex: 1;
+        width: 100%;
+        resize: none;
+        padding: 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+        font-family: 'Cascadia Code', Consolas, monospace;
+        font-size: 12.5px;
+        line-height: 1.55;
+        outline: none;
+      }
+      .status {
+        font-size: 12px;
+        color: var(--muted);
+        display: flex;
+        justify-content: space-between;
+      }
+      .status.error { color: var(--danger); }
+      .status.ok { color: var(--ok); }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <div class="toolbar">
+        <div class="group">
+          <button id="btn-format" class="primary">格式化</button>
+          <button id="btn-minify">压缩</button>
+          <button id="btn-paste">从剪贴板读取</button>
+          <select id="indent-select" title="缩进空格">
+            <option value="2">2 空格</option>
+            <option value="4">4 空格</option>
+          </select>
+        </div>
+        <div class="group">
+          <button id="btn-copy">复制结果</button>
+          <button id="btn-clear">清空</button>
+        </div>
+      </div>
+
+      <textarea id="editor" placeholder='粘贴或输入 JSON，例如 {"hello": "xstarter"}'></textarea>
+
+      <div id="status" class="status">
+        <span id="status-msg">就绪（运行在 xplugin:// 沙箱中）</span>
+        <span id="meta">0 字符</span>
+      </div>
+    </div>
+
+    <script>
+      (function () {
+        let seq = 0;
+        const pending = new Map();
+
+        function callHost(method, params = {}) {
+          const id = 'jf_' + Date.now() + '_' + (++seq);
+          return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              pending.delete(id);
+              reject(new Error('Host bridge timeout'));
+            }, 8000);
+            pending.set(id, { resolve, reject, timer });
+            window.parent.postMessage({ channel: 'xstarter:bridge:req', id, method, params }, '*');
+          });
+        }
+
+        const editor = document.getElementById('editor');
+        const indentSelect = document.getElementById('indent-select');
+        const statusEl = document.getElementById('status');
+        const statusMsg = document.getElementById('status-msg');
+        const metaEl = document.getElementById('meta');
+
+        function setStatus(msg, kind = '') {
+          statusMsg.textContent = msg;
+          statusEl.className = 'status' + (kind ? ' ' + kind : '');
+          metaEl.textContent = editor.value.length + ' 字符';
+        }
+
+        function formatJson(minify = false) {
+          const raw = editor.value.trim();
+          if (!raw) {
+            setStatus('请输入 JSON 内容');
+            return;
+          }
+          try {
+            const parsed = JSON.parse(raw);
+            const indent = minify ? 0 : Number(indentSelect.value) || 2;
+            editor.value = JSON.stringify(parsed, null, indent);
+            setStatus(minify ? '已压缩 JSON' : 'JSON 格式校验通过并已格式化', 'ok');
+          } catch (err) {
+            setStatus('JSON 解析错误: ' + err.message, 'error');
+          }
+        }
+
+        window.addEventListener('message', (event) => {
+          const data = event.data;
+          if (!data || typeof data !== 'object') return;
+
+          if (data.channel === 'xstarter:bridge:res') {
+            const entry = pending.get(data.id);
+            if (!entry) return;
+            clearTimeout(entry.timer);
+            pending.delete(data.id);
+            data.ok ? entry.resolve(data.result) : entry.reject(new Error(data.error));
+            return;
+          }
+
+          if (data.channel === 'xstarter:host:event') {
+            if (data.event === 'theme-change') {
+              document.querySelector('meta[name="color-scheme"]').content = data.payload;
+              document.documentElement.style.colorScheme = data.payload;
+            } else if (data.event === 'trigger-input') {
+              const q = (data.payload && data.payload.query) || '';
+              if (q.trim()) {
+                editor.value = q;
+                formatJson(false);
+              }
+            }
+          }
+        });
+
+        document.getElementById('btn-format').addEventListener('click', () => formatJson(false));
+        document.getElementById('btn-minify').addEventListener('click', () => formatJson(true));
+        document.getElementById('btn-clear').addEventListener('click', () => {
+          editor.value = '';
+          setStatus('已清空');
+        });
+        document.getElementById('btn-paste').addEventListener('click', async () => {
+          try {
+            const text = await callHost('clipboard.readText');
+            editor.value = text || '';
+            formatJson(false);
+          } catch (err) {
+            setStatus('读取剪贴板失败: ' + err.message, 'error');
+          }
+        });
+        document.getElementById('btn-copy').addEventListener('click', async () => {
+          try {
+            await callHost('clipboard.writeText', { text: editor.value });
+            setStatus('已复制到系统剪贴板', 'ok');
+          } catch (err) {
+            setStatus('写入剪贴板失败: ' + err.message, 'error');
+          }
+        });
+        indentSelect.addEventListener('change', async () => {
+          try {
+            await callHost('storage.set', { key: 'indent', value: Number(indentSelect.value) });
+            formatJson(false);
+          } catch {}
+        });
+        editor.addEventListener('input', () => {
+          metaEl.textContent = editor.value.length + ' 字符';
+        });
+
+        // Handshake with xstarter host and load saved indent preference
+        window.parent.postMessage({ channel: 'xstarter:plugin:ready' }, '*');
+        callHost('storage.get', { key: 'indent' })
+          .then((saved) => {
+            if (saved === 2 || saved === 4) {
+              indentSelect.value = String(saved);
+            }
+          })
+          .catch(() => {});
+      })();
+    </script>
+  </body>
+</html>

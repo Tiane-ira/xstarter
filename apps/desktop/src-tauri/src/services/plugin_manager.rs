@@ -1,0 +1,494 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use walkdir::WalkDir;
+use zip::ZipArchive;
+
+use crate::error::AppError;
+use crate::models::{InstalledExternalPlugin, PluginManifest};
+
+pub const VALID_PLATFORMS: &[&str] = &["windows", "macos", "linux"];
+
+pub fn current_platform() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "macos",
+        "linux" => "linux",
+        other => other,
+    }
+}
+
+pub fn normalize_platform(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win32" => Some("windows"),
+        "macos" | "darwin" => Some("macos"),
+        "linux" => Some("linux"),
+        _ => None,
+    }
+}
+
+pub fn is_manifest_supported_on(platforms: &[String], target_os: &str) -> bool {
+    if platforms.is_empty() {
+        return true;
+    }
+    let Some(target) = normalize_platform(target_os) else {
+        return true;
+    };
+    platforms
+        .iter()
+        .filter_map(|p| normalize_platform(p))
+        .any(|p| p == target)
+}
+
+pub struct PluginManager {
+    plugins_dir: PathBuf,
+    cache: RwLock<HashMap<String, InstalledExternalPlugin>>,
+}
+
+impl PluginManager {
+    pub fn new(plugins_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&plugins_dir);
+        let mgr = Self {
+            plugins_dir,
+            cache: RwLock::new(HashMap::new()),
+        };
+        let _ = mgr.reload();
+        mgr
+    }
+
+    pub fn reload(&self) -> Result<Vec<InstalledExternalPlugin>, AppError> {
+        std::fs::create_dir_all(&self.plugins_dir)?;
+        let mut map = HashMap::new();
+
+        for entry in std::fs::read_dir(&self.plugins_dir)? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let manifest_path = path.join("manifest.json");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            if let Ok(manifest) = load_and_validate_manifest(&manifest_path) {
+                let icon_url = manifest
+                    .icon
+                    .as_ref()
+                    .map(|ic| format!("xplugin://{}/{}", manifest.id, ic.trim_start_matches('/')));
+                let supported_on_current_platform =
+                    is_manifest_supported_on(&manifest.platforms, current_platform());
+                let installed = InstalledExternalPlugin {
+                    install_dir: path.to_string_lossy().to_string(),
+                    icon_url,
+                    supported_on_current_platform,
+                    manifest: manifest.clone(),
+                };
+                map.insert(manifest.id.clone(), installed);
+            }
+        }
+
+        let mut list: Vec<InstalledExternalPlugin> = map.values().cloned().collect();
+        list.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+
+        if let Ok(mut guard) = self.cache.write() {
+            *guard = map;
+        }
+        Ok(list)
+    }
+
+    pub fn list(&self) -> Vec<InstalledExternalPlugin> {
+        let mut list: Vec<InstalledExternalPlugin> = self
+            .cache
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        list.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+        list
+    }
+
+    pub fn has_permission(&self, plugin_id: &str, permission: &str) -> bool {
+        if plugin_id.starts_with("builtin.") {
+            return true;
+        }
+        self.cache
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.get(plugin_id).map(|p| {
+                    p.supported_on_current_platform
+                        && p.manifest.permissions.iter().any(|perm| perm == permission)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn ensure_supported(&self, plugin_id: &str) -> Result<(), AppError> {
+        if plugin_id.starts_with("builtin.") {
+            return Ok(());
+        }
+        let guard = self
+            .cache
+            .read()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(plugin) = guard.get(plugin_id) {
+            if !plugin.supported_on_current_platform {
+                return Err(AppError::UnsupportedPlatform {
+                    plugin_id: plugin_id.to_string(),
+                    current: current_platform().to_string(),
+                    supported: plugin.manifest.platforms.join(", "),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_worker_script(&self, plugin_id: &str) -> Result<String, AppError> {
+        self.ensure_supported(plugin_id)?;
+        let worker_rel = {
+            let guard = self
+                .cache
+                .read()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            let plugin = guard
+                .get(plugin_id)
+                .ok_or_else(|| AppError::NotFound(format!("Plugin {plugin_id} not found")))?;
+            plugin
+                .manifest
+                .entry
+                .as_ref()
+                .and_then(|e| e.worker.clone())
+                .filter(|w| !w.trim().is_empty())
+                .ok_or_else(|| AppError::NotFound(format!("Plugin {plugin_id} has no worker entry")))?
+        };
+        let (bytes, _) = self.resolve_asset(plugin_id, &worker_rel)?;
+        String::from_utf8(bytes)
+            .map_err(|e| AppError::InvalidManifest(format!("Worker script is not valid UTF-8: {e}")))
+    }
+
+    pub fn import_from_dir(&self, source_dir: &Path) -> Result<InstalledExternalPlugin, AppError> {
+        if !source_dir.is_dir() {
+            return Err(AppError::InvalidManifest("Selected path is not a directory".to_string()));
+        }
+        let manifest_path = source_dir.join("manifest.json");
+        let manifest = load_and_validate_manifest(&manifest_path)?;
+
+        if !is_manifest_supported_on(&manifest.platforms, current_platform()) {
+            return Err(AppError::UnsupportedPlatform {
+                plugin_id: manifest.id.clone(),
+                current: current_platform().to_string(),
+                supported: manifest.platforms.join(", "),
+            });
+        }
+
+        let dest_dir = self.plugins_dir.join(&manifest.id);
+        if dest_dir.exists() {
+            std::fs::remove_dir_all(&dest_dir)?;
+        }
+        copy_dir_recursive(source_dir, &dest_dir)?;
+
+        self.reload()?;
+        self.cache
+            .read()
+            .ok()
+            .and_then(|g| g.get(&manifest.id).cloned())
+            .ok_or_else(|| AppError::Internal("Failed to load installed plugin".to_string()))
+    }
+
+    pub fn import_from_archive(&self, archive_path: &Path) -> Result<InstalledExternalPlugin, AppError> {
+        let file = File::open(archive_path)?;
+        let mut archive = ZipArchive::new(file)?;
+
+        // Extract to a staging directory inside plugins_dir
+        let staging_dir = self
+            .plugins_dir
+            .join(format!(".staging-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&staging_dir)?;
+
+        let extract_result = (|| -> Result<PathBuf, AppError> {
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i)?;
+                let Some(enclosed) = entry.enclosed_name() else {
+                    return Err(AppError::InvalidManifest("Archive contains unsafe path".to_string()));
+                };
+                let out_path = staging_dir.join(enclosed);
+                if entry.is_dir() {
+                    std::fs::create_dir_all(&out_path)?;
+                } else {
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let mut out_file = File::create(&out_path)?;
+                    std::io::copy(&mut entry, &mut out_file)?;
+                }
+            }
+
+            // Support manifest.json at archive root or one nested folder deep
+            if staging_dir.join("manifest.json").is_file() {
+                return Ok(staging_dir.clone());
+            }
+            for item in std::fs::read_dir(&staging_dir)? {
+                let item = item?;
+                let p = item.path();
+                if p.is_dir() && p.join("manifest.json").is_file() {
+                    return Ok(p);
+                }
+            }
+            Err(AppError::InvalidManifest(
+                "Archive does not contain manifest.json at root or top-level folder".to_string(),
+            ))
+        })();
+
+        let installed = match extract_result {
+            Ok(plugin_root) => {
+                let res = self.import_from_dir(&plugin_root);
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                res
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                Err(err)
+            }
+        }?;
+
+        Ok(installed)
+    }
+
+    pub fn uninstall(&self, plugin_id: &str) -> Result<(), AppError> {
+        validate_plugin_id(plugin_id)?;
+        let dest_dir = self.plugins_dir.join(plugin_id);
+        if dest_dir.exists() {
+            std::fs::remove_dir_all(&dest_dir)?;
+        }
+        self.reload()?;
+        Ok(())
+    }
+
+    /// Safely resolve an asset inside a plugin directory for `xplugin://<plugin_id>/<rel_path>`
+    pub fn resolve_asset(&self, plugin_id: &str, rel_path: &str) -> Result<(Vec<u8>, String), AppError> {
+        validate_plugin_id(plugin_id)?;
+        let plugin_root = self.plugins_dir.join(plugin_id);
+        let canonical_root = plugin_root
+            .canonicalize()
+            .map_err(|_| AppError::NotFound(format!("Plugin {plugin_id} not found")))?;
+
+        let clean_rel = rel_path.trim_start_matches('/').replace('\\', "/");
+        if clean_rel.is_empty() || clean_rel.contains("..") {
+            return Err(AppError::NotFound("Invalid asset path".to_string()));
+        }
+
+        let target = canonical_root.join(&clean_rel);
+        let canonical_target = target
+            .canonicalize()
+            .map_err(|_| AppError::NotFound(format!("Asset {clean_rel} not found")))?;
+
+        if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_file() {
+            return Err(AppError::NotFound("Asset access denied".to_string()));
+        }
+
+        let mut bytes = Vec::new();
+        File::open(&canonical_target)?.read_to_end(&mut bytes)?;
+        let mime = mime_guess::from_path(&canonical_target)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string();
+        Ok((bytes, mime))
+    }
+}
+
+pub fn validate_plugin_id(id: &str) -> Result<(), AppError> {
+    if id.is_empty() || id.len() > 80 {
+        return Err(AppError::InvalidManifest("Plugin id must be 1..80 chars".to_string()));
+    }
+    if id.starts_with("builtin.") {
+        return Err(AppError::InvalidManifest("Plugin id cannot start with 'builtin.'".to_string()));
+    }
+    let ok = id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_');
+    if !ok || id.contains("..") {
+        return Err(AppError::InvalidManifest(
+            "Plugin id may only contain lowercase ASCII letters, digits, '.', '-', '_'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn load_and_validate_manifest(path: &Path) -> Result<PluginManifest, AppError> {
+    if !path.is_file() {
+        return Err(AppError::InvalidManifest("manifest.json not found".to_string()));
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let mut manifest: PluginManifest = serde_json::from_str(&raw)
+        .map_err(|e| AppError::InvalidManifest(format!("JSON parse error: {e}")))?;
+
+    validate_plugin_id(&manifest.id)?;
+    if manifest.name.trim().is_empty() {
+        return Err(AppError::InvalidManifest("Plugin name is required".to_string()));
+    }
+    if manifest.version.trim().is_empty() {
+        return Err(AppError::InvalidManifest("Plugin version is required".to_string()));
+    }
+    if manifest.modes.is_empty() {
+        return Err(AppError::InvalidManifest("Plugin must declare at least one mode ('inline' or 'view')".to_string()));
+    }
+    if !manifest.platforms.is_empty() {
+        let mut normalized = Vec::with_capacity(manifest.platforms.len());
+        for raw_plat in &manifest.platforms {
+            let Some(p) = normalize_platform(raw_plat) else {
+                return Err(AppError::InvalidManifest(format!(
+                    "Unsupported platform identifier '{raw_plat}' (expected one of: {})",
+                    VALID_PLATFORMS.join(", ")
+                )));
+            };
+            if !normalized.iter().any(|existing: &String| existing == p) {
+                normalized.push(p.to_string());
+            }
+        }
+        manifest.platforms = normalized;
+    }
+    Ok(manifest)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), AppError> {
+    let canonical_src = src.canonicalize()?;
+    std::fs::create_dir_all(dst)?;
+    for entry in WalkDir::new(&canonical_src).into_iter().filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(&canonical_src)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        // Skip node_modules or dotfiles like .git
+        if rel
+            .components()
+            .any(|c| c.as_os_str() == "node_modules" || c.as_os_str() == ".git")
+        {
+            continue;
+        }
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_plugin_id_rules() {
+        assert!(validate_plugin_id("com.xstarter.json-formatter").is_ok());
+        assert!(validate_plugin_id("builtin.evil").is_err());
+        assert!(validate_plugin_id("../escape").is_err());
+        assert!(validate_plugin_id("UpperCase").is_err());
+    }
+
+    #[test]
+    fn imports_dir_checks_permissions_and_blocks_path_traversal() {
+        let tmp = std::env::temp_dir().join(format!("xstarter_test_{}", uuid::Uuid::new_v4()));
+        let src = tmp.join("src_plugin");
+        let store = tmp.join("plugins");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            r#"{
+              "id": "com.test.sample",
+              "name": "Sample",
+              "version": "1.0.0",
+              "modes": ["view"],
+              "entry": { "view": "index.html" },
+              "permissions": ["storage"]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(src.join("index.html"), "<h1>hello</h1>").unwrap();
+
+        let mgr = PluginManager::new(store);
+        let installed = mgr.import_from_dir(&src).unwrap();
+        assert_eq!(installed.manifest.id, "com.test.sample");
+        assert!(mgr.has_permission("com.test.sample", "storage"));
+        assert!(!mgr.has_permission("com.test.sample", "clipboard.read"));
+
+        let (bytes, mime) = mgr.resolve_asset("com.test.sample", "index.html").unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes), "<h1>hello</h1>");
+        assert!(mime.contains("text/html"));
+        assert!(mgr.resolve_asset("com.test.sample", "../manifest.json").is_err());
+
+        mgr.uninstall("com.test.sample").unwrap();
+        assert!(mgr.list().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_manifest_platform_compatibility() {
+        assert!(is_manifest_supported_on(&[], "linux"));
+        assert!(is_manifest_supported_on(&["macos".into(), "linux".into()], "macos"));
+        assert!(!is_manifest_supported_on(&["macos".into(), "linux".into()], "windows"));
+
+        let other_platform = match current_platform() {
+            "windows" => "macos",
+            "macos" => "linux",
+            _ => "windows",
+        };
+
+        let tmp = std::env::temp_dir().join(format!("xstarter_plat_test_{}", uuid::Uuid::new_v4()));
+        let src = tmp.join("src_other");
+        let store = tmp.join("plugins");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            format!(
+                r#"{{
+                  "id": "com.test.other-os",
+                  "name": "Other OS Only",
+                  "version": "1.0.0",
+                  "platforms": ["{other_platform}"],
+                  "modes": ["view"],
+                  "entry": {{ "view": "index.html" }},
+                  "permissions": ["storage"]
+                }}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(src.join("index.html"), "<p>hi</p>").unwrap();
+
+        let mgr = PluginManager::new(store.clone());
+        // Direct import must be rejected on unsupported platform
+        assert!(matches!(
+            mgr.import_from_dir(&src),
+            Err(AppError::UnsupportedPlatform { .. })
+        ));
+
+        // Pre-existing plugin in plugins_dir is listed as unsupported and denied permissions
+        let preinstalled = store.join("com.test.other-os");
+        std::fs::create_dir_all(&preinstalled).unwrap();
+        std::fs::copy(src.join("manifest.json"), preinstalled.join("manifest.json")).unwrap();
+        std::fs::copy(src.join("index.html"), preinstalled.join("index.html")).unwrap();
+
+        let list = mgr.reload().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].supported_on_current_platform);
+        assert!(!mgr.has_permission("com.test.other-os", "storage"));
+        assert!(matches!(
+            mgr.ensure_supported("com.test.other-os"),
+            Err(AppError::UnsupportedPlatform { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,0 +1,33 @@
+{
+  "id": "com.xstarter.json-formatter",
+  "name": "JSON 格式化",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "description": "示例外部插件：支持正则自动识别 JSON、美化/压缩/校验，并演示剪贴板与持久化存储权限桥接",
+  "author": "xstarter",
+  "icon": "icon.svg",
+  "platforms": ["windows", "macos", "linux"],
+  "modes": ["view"],
+  "entry": {
+    "view": "index.html"
+  },
+  "triggers": [
+    {
+      "id": "format",
+      "label": "JSON 格式化",
+      "keywords": ["json", "format", "格式化"],
+      "regex": "^\\s*[{\\[][\\s\\S]*[}\\]]\\s*$",
+      "mode": "view"
+    }
+  ],
+  "permissions": ["clipboard.read", "clipboard.write", "storage"],
+  "settingsSchema": [
+    {
+      "key": "indent",
+      "type": "select",
+      "label": "默认缩进空格数",
+      "default": 2,
+      "options": [2, 4]
+    }
+  ]
+}

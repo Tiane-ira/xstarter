@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+.DS_Store
+Thumbs.db
+*.log
+*.xplugin
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/

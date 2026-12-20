@@ -1,0 +1,135 @@
+use std::path::Path;
+
+use crate::error::AppError;
+use crate::models::{AppEntry, SystemCommandKind};
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+pub trait PlatformAdapter: Send + Sync {
+    fn scan_system_apps(&self, icon_cache_dir: &Path) -> Result<Vec<AppEntry>, AppError>;
+    fn scan_custom_directory(&self, dir: &Path, icon_cache_dir: &Path) -> Result<Vec<AppEntry>, AppError>;
+    fn launch_app(
+        &self,
+        exec_path: &str,
+        args: Option<&str>,
+        working_dir: Option<&str>,
+    ) -> Result<(), AppError>;
+    fn execute_system_command(&self, cmd: SystemCommandKind) -> Result<(), AppError>;
+    fn extract_icon_to_png(&self, target_path: &Path, icon_cache_dir: &Path) -> Option<String>;
+}
+
+pub fn create_platform_adapter() -> Box<dyn PlatformAdapter> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsAdapter)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacOsAdapter)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxAdapter)
+    }
+}
+
+/// Returns the display session type on Linux ("wayland" or "x11"), or None on Windows/macOS.
+pub fn detect_session_type() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+            || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        {
+            return Some("wayland".to_string());
+        }
+        if std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("x11"))
+            .unwrap_or(false)
+            || std::env::var_os("DISPLAY").is_some()
+        {
+            return Some("x11".to_string());
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Whether `tauri-plugin-global-shortcut` works natively in the current session.
+/// On Linux Wayland, global shortcut grabbing is blocked by compositor security policy.
+pub fn is_global_shortcut_supported() -> bool {
+    detect_session_type().as_deref() != Some("wayland")
+}
+
+/// Parse a command-line argument string respecting single/double quotes and backslash escapes.
+#[allow(dead_code)]
+pub fn split_shell_args(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None, '"') | (None, '\'') => {
+                quote = Some(ch);
+            }
+            (Some(q), c) if c == q => {
+                quote = None;
+            }
+            (Some('"'), '\\') | (None, '\\') => {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' || next == ' ' || (quote.is_none() && next == '\'') {
+                        current.push(chars.next().unwrap());
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    current.push('\\');
+                }
+            }
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            (_, c) => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+pub fn make_entry_id(prefix: &str, unique: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(b":");
+    hasher.update(unique.to_lowercase().as_bytes());
+    let hash = hex::encode(hasher.finalize());
+    format!("{prefix}_{}", &hash[..16])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_shell_args_with_quotes_and_escapes() {
+        assert_eq!(
+            split_shell_args(r#"--flag "hello world" 'single arg' foo\ bar"#),
+            vec!["--flag", "hello world", "single arg", "foo bar"]
+        );
+    }
+}

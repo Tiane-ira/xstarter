@@ -1,0 +1,11 @@
+{
+  "name": "@xstarter/example-json-formatter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node ./scripts/pack.mjs",
+    "typecheck": "node -e \"console.log('example json-formatter ok')\"",
+    "test": "node -e \"console.log('example json-formatter ok')\""
+  }
+}

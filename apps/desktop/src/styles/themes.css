@@ -1,0 +1,157 @@
+/* ==========================================================================
+   xstarter Extracted Theme System
+   - Base semantic tokens (light & dark via CSS light-dark() + color-scheme)
+   - Configurable theme presets applied via :root[data-theme="<id>"]
+   ========================================================================== */
+
+:root {
+  color-scheme: light dark;
+
+  &:has(> head > meta[name='color-scheme'][content='dark']) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name='color-scheme'][content='light']) {
+    color-scheme: light;
+  }
+
+  /* Surfaces & Borders */
+  --bg-surface: light-dark(#ffffff, #13151a);
+  --bg-elevated: light-dark(#f7f8fa, #1a1d24);
+  --bg-subtle: light-dark(#f1f3f6, #21252f);
+  --bg-hover: light-dark(#eceff4, #252a36);
+  --bg-selected: light-dark(#eef2ff, rgba(129, 140, 248, 0.16));
+  --border-subtle: light-dark(#e6e8ee, #282c38);
+  --border-strong: light-dark(#cfd4df, #3a4052);
+
+  /* Typography */
+  --text-primary: light-dark(#111827, #f3f4f6);
+  --text-secondary: light-dark(#4b5563, #a5adbe);
+  --text-muted: light-dark(#6b7280, #7c8499);
+
+  /* Theme Accent (Default: Indigo) */
+  --accent: light-dark(#4f46e5, #818cf8);
+  --accent-hover: light-dark(#4338ca, #93a0fa);
+  --accent-soft: light-dark(rgba(79, 70, 229, 0.11), rgba(129, 140, 248, 0.18));
+  --accent-border: light-dark(rgba(79, 70, 229, 0.28), rgba(129, 140, 248, 0.34));
+  --accent-contrast: #ffffff;
+  --focus-ring: light-dark(#4f46e5, #a5b4fc);
+  --brand-gradient: linear-gradient(135deg, #4f46e5, #7c3aed);
+
+  /* Semantic Status */
+  --danger: light-dark(#dc2626, #f87171);
+  --danger-soft: light-dark(rgba(220, 38, 38, 0.1), rgba(248, 113, 113, 0.16));
+  --danger-contrast: #ffffff;
+  --success: light-dark(#15803d, #4ade80);
+  --success-soft: light-dark(#dcfce7, rgba(34, 197, 94, 0.16));
+
+  /* Plugin Category Icon Tones */
+  --tone-calc-bg: light-dark(#fef3c7, rgba(245, 158, 11, 0.18));
+  --tone-calc-fg: light-dark(#b45309, #fbbf24);
+  --tone-clip-bg: light-dark(#dbeafe, rgba(59, 130, 246, 0.18));
+  --tone-clip-fg: light-dark(#1d4ed8, #60a5fa);
+  --tone-sys-bg: light-dark(#fee2e2, rgba(239, 68, 68, 0.18));
+  --tone-sys-fg: light-dark(#b91c1c, #f87171);
+  --tone-web-bg: light-dark(#dcfce7, rgba(34, 197, 94, 0.18));
+  --tone-web-fg: light-dark(#15803d, #4ade80);
+
+  /* Controls & Feedback */
+  --toggle-track-off: light-dark(#cfd5e1, #383e4e);
+  --toggle-thumb: #ffffff;
+  --toast-bg: light-dark(#181b24, #f3f4f6);
+  --toast-fg: light-dark(#ffffff, #111827);
+  --backdrop-color: light-dark(rgba(15, 23, 42, 0.36), rgba(0, 0, 0, 0.56));
+  --shadow-popover: light-dark(
+    0 10px 30px rgba(15, 23, 42, 0.12),
+    0 12px 34px rgba(0, 0, 0, 0.45)
+  );
+  --shadow-dialog: light-dark(
+    0 20px 50px rgba(15, 23, 42, 0.2),
+    0 20px 54px rgba(0, 0, 0, 0.55)
+  );
+
+  /* Scrollbars (>= 3:1 thumb contrast) */
+  --scrollbar-thumb: light-dark(#949baa, #555c70);
+  --scrollbar-track: transparent;
+
+  /* Fluid Geometry & Typography Tokens */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --space-page: clamp(12px, 2.4vw, 20px);
+  --space-section: clamp(12px, 2vw, 16px);
+  --search-height: clamp(50px, 7.5vw, 56px);
+  --font-sans: 'Segoe UI Variable', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --font-mono: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
+}
+
+/* Preset: Ocean */
+:root[data-theme='ocean'] {
+  --bg-selected: light-dark(#e0f2fe, rgba(56, 189, 248, 0.16));
+  --accent: light-dark(#0284c7, #38bdf8);
+  --accent-hover: light-dark(#0369a1, #7dd3fc);
+  --accent-soft: light-dark(rgba(2, 132, 199, 0.11), rgba(56, 189, 248, 0.18));
+  --accent-border: light-dark(rgba(2, 132, 199, 0.28), rgba(56, 189, 248, 0.34));
+  --accent-contrast: light-dark(#ffffff, #082f49);
+  --focus-ring: light-dark(#0284c7, #7dd3fc);
+  --brand-gradient: linear-gradient(135deg, #0284c7, #0ea5e9);
+}
+
+/* Preset: Emerald */
+:root[data-theme='emerald'] {
+  --bg-selected: light-dark(#d1fae5, rgba(52, 211, 153, 0.15));
+  --accent: light-dark(#059669, #34d399);
+  --accent-hover: light-dark(#047857, #6ee7b7);
+  --accent-soft: light-dark(rgba(5, 150, 105, 0.11), rgba(52, 211, 153, 0.17));
+  --accent-border: light-dark(rgba(5, 150, 105, 0.28), rgba(52, 211, 153, 0.34));
+  --accent-contrast: light-dark(#ffffff, #052e16);
+  --focus-ring: light-dark(#059669, #6ee7b7);
+  --brand-gradient: linear-gradient(135deg, #059669, #10b981);
+}
+
+/* Preset: Amber */
+:root[data-theme='amber'] {
+  --bg-surface: light-dark(#fffefb, #161513);
+  --bg-elevated: light-dark(#f9f7f2, #1e1c19);
+  --bg-subtle: light-dark(#f3efe7, #27241f);
+  --bg-hover: light-dark(#efeae0, #2d2923);
+  --bg-selected: light-dark(#fef3c7, rgba(251, 191, 36, 0.16));
+  --border-subtle: light-dark(#eae5db, #312d27);
+  --border-strong: light-dark(#d5cec0, #443e35);
+  --accent: light-dark(#c26208, #fbbf24);
+  --accent-hover: light-dark(#a14f06, #fcd34d);
+  --accent-soft: light-dark(rgba(194, 98, 8, 0.11), rgba(251, 191, 36, 0.17));
+  --accent-border: light-dark(rgba(194, 98, 8, 0.28), rgba(251, 191, 36, 0.34));
+  --accent-contrast: light-dark(#ffffff, #271a03);
+  --focus-ring: light-dark(#c26208, #fcd34d);
+  --brand-gradient: linear-gradient(135deg, #d97706, #f59e0b);
+}
+
+/* Preset: Rose */
+:root[data-theme='rose'] {
+  --bg-selected: light-dark(#ffe4e6, rgba(251, 113, 133, 0.16));
+  --accent: light-dark(#e11d48, #fb7185);
+  --accent-hover: light-dark(#be123c, #fda4af);
+  --accent-soft: light-dark(rgba(225, 29, 72, 0.11), rgba(251, 113, 133, 0.18));
+  --accent-border: light-dark(rgba(225, 29, 72, 0.28), rgba(251, 113, 133, 0.34));
+  --accent-contrast: light-dark(#ffffff, #3b0714);
+  --focus-ring: light-dark(#e11d48, #fda4af);
+  --brand-gradient: linear-gradient(135deg, #e11d48, #f43f5e);
+}
+
+/* Preset: Graphite (Minimal Monochrome) */
+:root[data-theme='graphite'] {
+  --bg-surface: light-dark(#ffffff, #121214);
+  --bg-elevated: light-dark(#f6f6f7, #1a1a1d);
+  --bg-subtle: light-dark(#efefee, #232327);
+  --bg-hover: light-dark(#ebebed, #27272c);
+  --bg-selected: light-dark(#e5e7eb, rgba(229, 231, 235, 0.13));
+  --border-subtle: light-dark(#e4e4e7, #27272a);
+  --border-strong: light-dark(#cfcfd4, #3f3f46);
+  --accent: light-dark(#27272a, #e4e4e7);
+  --accent-hover: light-dark(#18181b, #ffffff);
+  --accent-soft: light-dark(rgba(39, 39, 42, 0.09), rgba(228, 228, 231, 0.14));
+  --accent-border: light-dark(rgba(39, 39, 42, 0.24), rgba(228, 228, 231, 0.28));
+  --accent-contrast: light-dark(#ffffff, #111113);
+  --focus-ring: light-dark(#27272a, #e4e4e7);
+  --brand-gradient: linear-gradient(135deg, #27272a, #52525b);
+}

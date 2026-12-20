@@ -1,0 +1,724 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, CornerDownLeft, Search, Settings as SettingsIcon, X } from 'lucide-react';
+import { isPluginSupportedOnPlatform } from '@xstarter/plugin-sdk';
+import {
+  DEFAULT_SETTINGS,
+  ipc,
+  type AppEntry,
+  type AppInfo,
+  type AppSettings,
+  type InstalledExternalPlugin,
+  type PluginStateRecord,
+  type UsageStat,
+} from '../core/ipc/client';
+import { t } from '../core/i18n';
+import { detectRuntimePlatform, isMacOs } from '../core/platform';
+import {
+  applyThemeToDocument,
+  COLOR_SCHEME_STORAGE_KEY,
+  normalizeThemePreset,
+  THEME_PRESET_STORAGE_KEY,
+} from '../core/theme';
+import type { LauncherActionItem, UnifiedPluginRecord } from '../core/registry/types';
+import { routeSearchQuery } from '../core/router/engine';
+import {
+  queryExternalPluginWorker,
+  terminateExternalPluginWorker,
+} from '../core/sandbox/ExternalPluginWorker';
+import { PluginSandboxFrame } from '../core/sandbox/PluginSandboxFrame';
+import { BUILTIN_PLUGINS } from '../plugins';
+import { ActionIcon } from '../components/ActionIcon';
+import { ConfirmDialog, type ConfirmDialogRequest } from '../components/ConfirmDialog';
+import { SettingsView, type SettingsTab } from '../views/SettingsView';
+
+type ActiveViewState =
+  | { kind: 'launcher' }
+  | { kind: 'settings'; tab: SettingsTab }
+  | { kind: 'plugin'; pluginId: string; initialQuery?: string; triggerId?: string };
+
+export function App() {
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [externalPlugins, setExternalPlugins] = useState<InstalledExternalPlugin[]>([]);
+  const [pluginStates, setPluginStates] = useState<PluginStateRecord[]>([]);
+  const [apps, setApps] = useState<AppEntry[]>([]);
+  const [usageStats, setUsageStats] = useState<UsageStat[]>([]);
+  const [query, setQuery] = useState('');
+  const [activeView, setActiveView] = useState<ActiveViewState>({ kind: 'launcher' });
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [externalInlineItems, setExternalInlineItems] = useState<LauncherActionItem[]>([]);
+  const [toast, setToast] = useState<string | null>(null);
+  const [confirmReq, setConfirmReq] = useState<ConfirmDialogRequest | null>(null);
+  const [systemPrefersDark, setSystemPrefersDark] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false,
+  );
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const activeViewRef = useRef<ActiveViewState>(activeView);
+  activeViewRef.current = activeView;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  const hideWindow = useCallback(async () => {
+    await ipc.hideMainWindow();
+  }, []);
+
+  // Track OS color scheme & cross-tab storage sync for theme settings
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener('change', onChange);
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === COLOR_SCHEME_STORAGE_KEY) {
+        const nextMode =
+          e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'system';
+        setSettings((prev) => (prev.theme === nextMode ? prev : { ...prev, theme: nextMode }));
+      } else if (e.key === THEME_PRESET_STORAGE_KEY) {
+        const nextPreset = normalizeThemePreset(e.newValue);
+        setSettings((prev) =>
+          prev.themePreset === nextPreset ? prev : { ...prev, themePreset: nextPreset },
+        );
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      mq.removeEventListener('change', onChange);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    applyThemeToDocument(settings.theme, settings.themePreset);
+  }, [settings.theme, settings.themePreset]);
+
+  const resolvedTheme: 'light' | 'dark' =
+    settings.theme === 'system' ? (systemPrefersDark ? 'dark' : 'light') : settings.theme;
+
+  // Bootstrap initial data from Rust backend
+  const loadBootstrap = useCallback(async () => {
+    const [info, s, ext, states, appList, stats] = await Promise.all([
+      ipc.getAppInfo(),
+      ipc.getSettings(),
+      ipc.listExternalPlugins(),
+      ipc.getPluginStates(),
+      ipc.listApps(),
+      ipc.getUsageStats(),
+    ]);
+    setAppInfo(info);
+    setSettings(s);
+    setExternalPlugins(ext);
+    setPluginStates(states);
+    setApps(appList);
+    setUsageStats(stats);
+  }, []);
+
+  useEffect(() => {
+    void loadBootstrap();
+  }, [loadBootstrap]);
+
+  // Listen to backend Tauri events (global shortcut show, tray settings, apps refreshed)
+  useEffect(() => {
+    const unlisteners: Array<() => void> = [];
+    void Promise.all([
+      ipc.listenEvent('xstarter://window-shown', () => {
+        setTimeout(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }, 20);
+      }),
+      ipc.listenEvent('xstarter://open-settings', () => {
+        setActiveView({ kind: 'settings', tab: 'plugins' });
+        setQuery('');
+      }),
+      ipc.listenEvent('xstarter://open-about', () => {
+        setActiveView({ kind: 'settings', tab: 'about' });
+        setQuery('');
+      }),
+      ipc.listenEvent<boolean>('xstarter://open-clipboard', (allowToggleHide) => {
+        const current = activeViewRef.current;
+        if (
+          allowToggleHide &&
+          current.kind === 'plugin' &&
+          current.pluginId === 'builtin.clipboard'
+        ) {
+          void ipc.hideMainWindow();
+          return;
+        }
+        setActiveView({ kind: 'plugin', pluginId: 'builtin.clipboard' });
+        setQuery('');
+        setTimeout(() => {
+          searchInputRef.current?.focus();
+        }, 20);
+      }),
+      ipc.listenEvent('xstarter://apps-updated', async () => {
+        const latest = await ipc.listApps();
+        setApps(latest);
+      }),
+    ]).then((fns) => unlisteners.push(...fns));
+
+    return () => {
+      unlisteners.forEach((u) => u());
+    };
+  }, []);
+
+  const currentOs = useMemo(() => detectRuntimePlatform(appInfo?.os), [appInfo?.os]);
+  const globalShortcutsSupported = appInfo?.globalShortcutsSupported ?? true;
+
+  // Build unified plugin registry (built-in + external + persisted states)
+  const plugins = useMemo<UnifiedPluginRecord[]>(() => {
+    const stateMap = new Map<string, PluginStateRecord>();
+    for (const rec of pluginStates) {
+      stateMap.set(rec.pluginId, rec);
+    }
+
+    const builtinRecords: UnifiedPluginRecord[] = BUILTIN_PLUGINS.map((bp) => {
+      const saved = stateMap.get(bp.manifest.id);
+      const mergedConfig = { ...bp.defaultConfig, ...(saved?.config ?? {}) };
+      const supported = isPluginSupportedOnPlatform(bp.manifest, currentOs);
+      const state: PluginStateRecord = saved
+        ? { ...saved, enabled: supported && saved.enabled, config: mergedConfig }
+        : {
+            pluginId: bp.manifest.id,
+            enabled: supported && bp.defaultEnabled,
+            customKeywords: [],
+            config: mergedConfig,
+            sourceType: 'builtin',
+            installedAt: 0,
+          };
+      return {
+        id: bp.manifest.id,
+        sourceType: 'builtin',
+        manifest: bp.manifest,
+        state,
+        supportedOnCurrentPlatform: supported,
+        builtin: bp,
+      };
+    });
+
+    const externalRecords: UnifiedPluginRecord[] = externalPlugins.map((ext) => {
+      const saved = stateMap.get(ext.manifest.id);
+      const supported =
+        ext.supportedOnCurrentPlatform && isPluginSupportedOnPlatform(ext.manifest, currentOs);
+      const state: PluginStateRecord = saved
+        ? { ...saved, enabled: supported && saved.enabled }
+        : {
+            pluginId: ext.manifest.id,
+            enabled: supported,
+            customKeywords: [],
+            config: {},
+            sourceType: 'external',
+            installedAt: Date.now(),
+          };
+      return {
+        id: ext.manifest.id,
+        sourceType: 'external',
+        manifest: ext.manifest,
+        state,
+        supportedOnCurrentPlatform: supported,
+        iconUrl: ext.iconUrl,
+      };
+    });
+
+    return [...builtinRecords, ...externalRecords];
+  }, [pluginStates, externalPlugins, currentOs]);
+
+  const usageMap = useMemo(() => {
+    const m = new Map<string, UsageStat>();
+    for (const stat of usageStats) m.set(stat.itemKey, stat);
+    return m;
+  }, [usageStats]);
+
+  const openPluginView = useCallback((pluginId: string, initialQuery?: string, triggerId?: string) => {
+    setActiveView({ kind: 'plugin', pluginId, initialQuery, triggerId });
+    setQuery(initialQuery ?? '');
+    setTimeout(() => searchInputRef.current?.focus(), 20);
+  }, []);
+
+  const openSettings = useCallback((tab: SettingsTab = 'plugins') => {
+    setActiveView({ kind: 'settings', tab });
+    setQuery('');
+  }, []);
+
+  // Synchronous hybrid route evaluation
+  const syncResults = useMemo(() => {
+    if (activeView.kind !== 'launcher') return [];
+    return routeSearchQuery({
+      query,
+      plugins,
+      apps,
+      usageMap,
+      settings,
+      platformOs: currentOs,
+      showToast,
+      hideWindow,
+      openPluginView,
+      openSettings,
+    });
+  }, [
+    activeView.kind,
+    query,
+    plugins,
+    apps,
+    usageMap,
+    settings,
+    currentOs,
+    showToast,
+    hideWindow,
+    openPluginView,
+    openSettings,
+  ]);
+
+  // Asynchronous external Worker inline queries (with debounce & timeout fuse)
+  useEffect(() => {
+    if (activeView.kind !== 'launcher' || !query.trim()) {
+      setExternalInlineItems([]);
+      return;
+    }
+    const workerPlugins = plugins.filter(
+      (p) =>
+        p.sourceType === 'external' &&
+        p.supportedOnCurrentPlatform &&
+        p.state.enabled &&
+        p.manifest.modes.includes('inline') &&
+        Boolean(p.manifest.entry?.worker),
+    );
+    if (workerPlugins.length === 0) {
+      setExternalInlineItems([]);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const batches = await Promise.all(
+        workerPlugins.map(async (p) => {
+          const items = await queryExternalPluginWorker(p.manifest, query.trim());
+          return items.map<LauncherActionItem>((it) => ({
+            id: `ext:${p.id}:${it.id}`,
+            pluginId: p.id,
+            title: it.title,
+            subtitle: it.subtitle,
+            badge: it.badge || p.manifest.name,
+            iconType: 'plugin',
+            iconUrl: p.iconUrl,
+            score: it.score ?? 85,
+            kind: it.enterView ? 'enter-view' : 'execute',
+            execute: async () => {
+              if (it.enterView) {
+                openPluginView(p.id, query.trim());
+              } else if (it.copyText) {
+                await ipc.writeClipboardText(it.copyText);
+                showToast(t(settings.language, 'copied'));
+                await hideWindow();
+              }
+            },
+          }));
+        }),
+      );
+      if (!cancelled) {
+        setExternalInlineItems(batches.flat());
+      }
+    }, 60);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeView.kind, query, plugins, openPluginView, showToast, hideWindow, settings.language]);
+
+  const results = useMemo(() => {
+    if (externalInlineItems.length === 0) return syncResults;
+    return [...syncResults, ...externalInlineItems].sort((a, b) => b.score - a.score).slice(0, 24);
+  }, [syncResults, externalInlineItems]);
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [query, activeView.kind]);
+
+  // Keep selected row visible during keyboard navigation
+  useEffect(() => {
+    const row = listContainerRef.current?.querySelector<HTMLElement>(`[data-idx="${selectedIndex}"]`);
+    row?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIndex]);
+
+  // Dynamically resize Tauri window to match launcher content or plugin panel
+  useEffect(() => {
+    if (activeView.kind === 'settings' || activeView.kind === 'plugin') {
+      void ipc.setWindowSize(780, 560);
+      return;
+    }
+    const headerHeight = 56;
+    const footerHeight = results.length > 0 ? 32 : 0;
+    const rowHeight = 48;
+    const listPadding = results.length > 0 ? 12 : 0;
+    const visibleRows = Math.min(results.length, 8);
+    const totalHeight =
+      results.length === 0 && query.trim()
+        ? headerHeight + 76
+        : headerHeight + visibleRows * rowHeight + listPadding + footerHeight;
+    void ipc.setWindowSize(720, Math.max(60, Math.min(500, totalHeight)));
+  }, [activeView.kind, results.length, query]);
+
+  const executeItem = useCallback(
+    async (item: LauncherActionItem) => {
+      const run = async () => {
+        try {
+          if (item.usageKey) {
+            void ipc.recordUsage(item.usageKey, item.pluginId).then(async () => {
+              const stats = await ipc.getUsageStats();
+              setUsageStats(stats);
+            });
+          }
+          await item.execute?.();
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err));
+        }
+      };
+
+      if (item.requiresConfirmation) {
+        setConfirmReq({
+          title: item.requiresConfirmation.title,
+          message: item.requiresConfirmation.message,
+          confirmLabel: item.requiresConfirmation.confirmLabel,
+          cancelLabel: t(settings.language, 'cancel'),
+          destructive: true,
+          onConfirm: run,
+        });
+        return;
+      }
+      await run();
+    },
+    [settings.language, showToast],
+  );
+
+  // Global keyboard shortcuts inside the launcher window (IME-safe)
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (confirmReq) return;
+
+      const nativeEvt = e.nativeEvent;
+      if (nativeEvt.isComposing || nativeEvt.keyCode === 229) {
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        openSettings('plugins');
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        const openPopover = document.querySelector<HTMLElement>('[popover]:popover-open');
+        if (openPopover) {
+          return;
+        }
+        e.preventDefault();
+        if (activeView.kind !== 'launcher') {
+          setActiveView({ kind: 'launcher' });
+          setQuery('');
+          setTimeout(() => searchInputRef.current?.focus(), 20);
+        } else if (query.length > 0) {
+          setQuery('');
+        } else {
+          void hideWindow();
+        }
+        return;
+      }
+
+      if (activeView.kind !== 'launcher') return;
+
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedIndex((prev) => (results.length ? (prev + 1) % results.length : 0));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedIndex((prev) =>
+          results.length ? (prev - 1 + results.length) % results.length : 0,
+        );
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        const selected = results[selectedIndex];
+        if (!selected) return;
+        if (e.key === 'Tab' && selected.kind !== 'enter-view') return;
+        e.preventDefault();
+        void executeItem(selected);
+      }
+    },
+    [
+      activeView.kind,
+      confirmReq,
+      executeItem,
+      hideWindow,
+      openSettings,
+      query.length,
+      results,
+      selectedIndex,
+    ],
+  );
+
+  // Settings & plugin mutations
+  const handleUpdateSettings = async (next: AppSettings) => {
+    const saved = await ipc.updateSettings(next);
+    setSettings(saved);
+  };
+
+  const handleUpdateHotkey = async (hotkey: string) => {
+    const saved = await ipc.updateGlobalShortcut(hotkey);
+    setSettings(saved);
+  };
+
+  const handleTogglePlugin = async (plugin: UnifiedPluginRecord, enabled: boolean) => {
+    if (enabled && !plugin.supportedOnCurrentPlatform) {
+      showToast(t(settings.language, 'unsupportedPlatformBadge'));
+      return;
+    }
+    await ipc.setPluginEnabled(plugin.id, enabled, plugin.sourceType);
+    if (!enabled && plugin.sourceType === 'external') {
+      terminateExternalPluginWorker(plugin.id);
+    }
+    const latestStates = await ipc.getPluginStates();
+    setPluginStates(latestStates);
+  };
+
+  const handleUpdatePluginState = async (record: PluginStateRecord) => {
+    await ipc.updatePluginState(record);
+    const latestStates = await ipc.getPluginStates();
+    setPluginStates(latestStates);
+  };
+
+  const handleReloadPlugins = async () => {
+    const [ext, states] = await Promise.all([
+      ipc.reloadExternalPlugins(),
+      ipc.getPluginStates(),
+    ]);
+    setExternalPlugins(ext);
+    setPluginStates(states);
+  };
+
+  const activePlugin =
+    activeView.kind === 'plugin'
+      ? plugins.find((p) => p.id === activeView.pluginId) ?? null
+      : null;
+  const selectedItem = results[selectedIndex] ?? null;
+
+  return (
+    <div className="launcher-shell" onKeyDown={handleKeyDown}>
+      {/* Top Search & Navigation Bar */}
+      <header className="search-bar" data-tauri-drag-region>
+        {activeView.kind !== 'launcher' ? (
+          <button
+            type="button"
+            className="plugin-chip"
+            onClick={() => {
+              setActiveView({ kind: 'launcher' });
+              setQuery('');
+              setTimeout(() => searchInputRef.current?.focus(), 20);
+            }}
+            title={`${t(settings.language, 'escBack')} (Esc)`}
+          >
+            <ArrowLeft size={14} />
+            <span>
+              {activeView.kind === 'settings'
+                ? t(settings.language, 'settingsTitle')
+                : activePlugin?.manifest.name ?? activeView.pluginId}
+            </span>
+          </button>
+        ) : (
+          <span className="search-icon" aria-hidden="true">
+            <Search size={17} />
+          </span>
+        )}
+
+        {activeView.kind === 'settings' ? (
+          <div className="settings-bar-spacer" data-tauri-drag-region />
+        ) : (
+          <input
+            ref={searchInputRef}
+            type="text"
+            className="search-input"
+            aria-label={
+              activeView.kind === 'plugin'
+                ? t(settings.language, 'pluginSearchPlaceholder')
+                : t(settings.language, 'searchPlaceholder')
+            }
+            autoFocus
+            spellCheck={false}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={
+              activeView.kind === 'plugin'
+                ? t(settings.language, 'pluginSearchPlaceholder')
+                : t(settings.language, 'searchPlaceholder')
+            }
+          />
+        )}
+
+        <div className="search-bar-right">
+          {activeView.kind !== 'settings' && query.length > 0 && (
+            <button
+              type="button"
+              className="btn-icon btn-clear-query"
+              aria-label={settings.language === 'zh-CN' ? '清空' : 'Clear'}
+              onClick={() => {
+                setQuery('');
+                searchInputRef.current?.focus();
+              }}
+            >
+              <X size={14} />
+            </button>
+          )}
+          {activeView.kind !== 'settings' && (
+            <button
+              type="button"
+              className="btn-icon"
+              title={`${t(settings.language, 'settingsTitle')} (${isMacOs(currentOs) ? '⌘,' : 'Ctrl+,'})`}
+              aria-label={t(settings.language, 'settingsTitle')}
+              onClick={() => openSettings('plugins')}
+            >
+              <SettingsIcon size={16} />
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Main Dynamic Body */}
+      {activeView.kind === 'launcher' && (
+        <>
+          {results.length > 0 && (
+            <div ref={listContainerRef} className="results-list scroller" role="listbox">
+              {results.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === selectedIndex}
+                  data-idx={idx}
+                  className={`result-row ${idx === selectedIndex ? 'selected' : ''}`}
+                  onMouseEnter={() => setSelectedIndex(idx)}
+                  onClick={() => void executeItem(item)}
+                >
+                  <ActionIcon
+                    iconType={item.iconType}
+                    iconPath={item.iconPath}
+                    iconUrl={item.iconUrl}
+                    pluginId={item.pluginId}
+                  />
+                  <div className="result-text">
+                    <span className="result-title">{item.title}</span>
+                    {item.subtitle && <span className="result-subtitle">{item.subtitle}</span>}
+                  </div>
+                  <div className="result-right">
+                    {item.badge && <span className="result-badge">{item.badge}</span>}
+                    {idx === selectedIndex && (
+                      <span className="enter-hint" aria-hidden="true">
+                        <CornerDownLeft size={11} />
+                      </span>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {results.length === 0 && query.trim().length > 0 && (
+            <div className="empty-launcher">{t(settings.language, 'noResults')}</div>
+          )}
+
+          {results.length > 0 && (
+            <footer className="launcher-footer">
+              <div className="footer-hints">
+                <span>
+                  <kbd>↑</kbd>
+                  <kbd>↓</kbd>
+                </span>
+                <span>
+                  <kbd>Esc</kbd> {t(settings.language, 'escHide')}
+                </span>
+              </div>
+              <div className="footer-action">
+                {selectedItem && (
+                  <span>
+                    <kbd>↵</kbd>{' '}
+                    {selectedItem.kind === 'enter-view'
+                      ? t(settings.language, 'enterPlugin')
+                      : selectedItem.pluginId === 'builtin.calculator'
+                        ? t(settings.language, 'enterToCopy')
+                        : selectedItem.pluginId === 'builtin.application'
+                          ? t(settings.language, 'enterToOpen')
+                          : t(settings.language, 'enterToRun')}
+                  </span>
+                )}
+              </div>
+            </footer>
+          )}
+        </>
+      )}
+
+      {activeView.kind === 'settings' && (
+        <SettingsView
+          initialTab={activeView.tab}
+          settings={settings}
+          appInfo={appInfo}
+          platformOs={currentOs}
+          globalShortcutsSupported={globalShortcutsSupported}
+          plugins={plugins}
+          systemPrefersDark={systemPrefersDark}
+          onUpdateSettings={handleUpdateSettings}
+          onUpdateHotkey={handleUpdateHotkey}
+          onTogglePlugin={handleTogglePlugin}
+          onUpdatePluginState={handleUpdatePluginState}
+          onReloadPlugins={handleReloadPlugins}
+          showToast={showToast}
+        />
+      )}
+
+      {activeView.kind === 'plugin' && activePlugin && (
+        <main className="plugin-view-container">
+          {activePlugin.sourceType === 'builtin' && activePlugin.builtin?.renderView ? (
+            activePlugin.builtin.renderView({
+              query,
+              initialQuery: activeView.initialQuery,
+              triggerId: activeView.triggerId,
+              settings,
+              pluginState: activePlugin.state,
+              platformOs: currentOs,
+              onUpdateSettings: handleUpdateSettings,
+              onUpdatePluginState: handleUpdatePluginState,
+              onCloseView: () => {
+                setActiveView({ kind: 'launcher' });
+                setQuery('');
+              },
+              showToast,
+              hideWindow,
+            })
+          ) : (
+            <PluginSandboxFrame
+              manifest={activePlugin.manifest}
+              initialQuery={activeView.initialQuery}
+              triggerId={activeView.triggerId}
+              liveQuery={query}
+              resolvedTheme={resolvedTheme}
+              language={settings.language}
+              onToast={showToast}
+            />
+          )}
+        </main>
+      )}
+
+      {toast && (
+        <div className="toast-banner" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
+
+      <ConfirmDialog request={confirmReq} onDismiss={() => setConfirmReq(null)} />
+    </div>
+  );
+}

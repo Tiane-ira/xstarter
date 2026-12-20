@@ -1,0 +1,490 @@
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use base64::Engine;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size, State};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_opener::OpenerExt;
+
+use crate::error::AppError;
+use crate::models::{
+    AppEntry, AppInfo, AppSettings, ClipboardItem, InstalledExternalPlugin, ManualAppInput,
+    PluginStateRecord, SystemCommandKind, UsageStat,
+};
+use crate::services::clipboard::remove_files;
+use crate::AppState;
+
+// --- Settings, App Info & Window ---
+
+#[tauri::command]
+pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
+    AppInfo {
+        name: "xstarter".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: crate::services::plugin_manager::current_platform().to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        tauri_version: tauri::VERSION.to_string(),
+        data_dir: state.data_dir.to_string_lossy().to_string(),
+        plugins_dir: state.data_dir.join("plugins").to_string_lossy().to_string(),
+        session_type: crate::platform::detect_session_type(),
+        global_shortcuts_supported: crate::platform::is_global_shortcut_supported(),
+    }
+}
+
+#[tauri::command]
+pub fn get_settings(app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, AppError> {
+    let mut settings = state.db.get_settings()?;
+    if let Ok(enabled) = app.autolaunch().is_enabled() {
+        settings.autostart = enabled;
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, AppError> {
+    // Sync autostart with OS
+    let autolaunch = app.autolaunch();
+    if settings.autostart {
+        let _ = autolaunch.enable();
+    } else {
+        let _ = autolaunch.disable();
+    }
+    state.db.save_settings(&settings)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn update_global_shortcut(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hotkey: String,
+) -> Result<AppSettings, AppError> {
+    let trimmed = crate::apply_launcher_shortcut(&app, &state, &hotkey)?;
+    let mut settings = state.db.get_settings()?;
+    settings.hotkey = trimmed;
+    state.db.save_settings(&settings)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn set_window_size(app: AppHandle, width: f64, height: f64) -> Result<(), AppError> {
+    if let Some(win) = app.get_webview_window("main") {
+        let monitor = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| win.primary_monitor().ok().flatten());
+
+        let (max_w, max_h) = if let Some(ref m) = monitor {
+            let scale = m.scale_factor();
+            let work = m.work_area();
+            (
+                ((work.size.width as f64 / scale) - 24.0).clamp(360.0, 1280.0),
+                ((work.size.height as f64 / scale) - 32.0).clamp(240.0, 900.0),
+            )
+        } else {
+            (1280.0, 900.0)
+        };
+
+        let w = width.clamp(360.0, max_w);
+        let h = height.clamp(58.0, max_h);
+
+        let prev_width = monitor.as_ref().and_then(|m| {
+            let scale = m.scale_factor();
+            win.outer_size().ok().map(|s| s.width as f64 / scale)
+        });
+
+        win.set_size(Size::Logical(LogicalSize::new(w, h)))
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        // Keep horizontally centered when width changes and ensure bottom never clips off-screen
+        if let Some(monitor) = monitor {
+            let scale = monitor.scale_factor();
+            let work = monitor.work_area();
+            let work_x = work.position.x as f64 / scale;
+            let work_y = work.position.y as f64 / scale;
+            let work_w = work.size.width as f64 / scale;
+            let work_h = work.size.height as f64 / scale;
+
+            if let Ok(pos) = win.outer_position() {
+                let mut x = pos.x as f64 / scale;
+                let mut y = pos.y as f64 / scale;
+                let mut moved = false;
+
+                if prev_width.map(|pw| (pw - w).abs() > 2.0).unwrap_or(false) {
+                    x = work_x + ((work_w - w) / 2.0).max(0.0);
+                    moved = true;
+                }
+                let max_y = (work_y + work_h - h - 16.0).max(work_y + 16.0);
+                if y > max_y {
+                    y = max_y;
+                    moved = true;
+                }
+                if moved {
+                    let _ = win.set_position(Position::Logical(LogicalPosition::new(x, y)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn hide_main_window(app: AppHandle) -> Result<(), AppError> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_suppress_blur_hide(state: State<'_, AppState>, suppress: bool) {
+    state.suppress_blur_hide.store(suppress, Ordering::SeqCst);
+}
+
+// --- Plugin Management ---
+
+#[tauri::command]
+pub fn list_external_plugins(state: State<'_, AppState>) -> Result<Vec<InstalledExternalPlugin>, AppError> {
+    Ok(state.plugins.list())
+}
+
+#[tauri::command]
+pub fn reload_external_plugins(state: State<'_, AppState>) -> Result<Vec<InstalledExternalPlugin>, AppError> {
+    state.plugins.reload()
+}
+
+#[tauri::command]
+pub fn get_plugin_states(state: State<'_, AppState>) -> Result<Vec<PluginStateRecord>, AppError> {
+    state.db.get_all_plugin_states()
+}
+
+#[tauri::command]
+pub fn set_plugin_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plugin_id: String,
+    enabled: bool,
+    source_type: String,
+) -> Result<(), AppError> {
+    if enabled {
+        state.plugins.ensure_supported(&plugin_id)?;
+    }
+    state.db.set_plugin_enabled(&plugin_id, enabled, &source_type)?;
+    if plugin_id == crate::CLIPBOARD_PLUGIN_ID {
+        let (_, cb_hotkey) = crate::get_clipboard_shortcut_config(&state.db);
+        let _ = crate::apply_clipboard_shortcut(&app, &state, enabled, &cb_hotkey);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn update_plugin_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    record: PluginStateRecord,
+) -> Result<(), AppError> {
+    if record.enabled {
+        state.plugins.ensure_supported(&record.plugin_id)?;
+    }
+    if record.plugin_id == crate::CLIPBOARD_PLUGIN_ID {
+        let (_, prev_hotkey) = crate::get_clipboard_shortcut_config(&state.db);
+        let next_hotkey = crate::extract_clipboard_hotkey(&record.config);
+        let res = crate::apply_clipboard_shortcut(&app, &state, record.enabled, &next_hotkey);
+        if next_hotkey != prev_hotkey {
+            res?;
+        }
+    }
+    state.db.upsert_plugin_state(&record)
+}
+
+#[tauri::command]
+pub fn read_plugin_worker_script(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> Result<String, AppError> {
+    state.plugins.read_worker_script(&plugin_id)
+}
+
+#[tauri::command]
+pub fn import_plugin_dir(
+    state: State<'_, AppState>,
+    dir_path: String,
+) -> Result<InstalledExternalPlugin, AppError> {
+    let installed = state.plugins.import_from_dir(Path::new(&dir_path))?;
+    state
+        .db
+        .set_plugin_enabled(&installed.manifest.id, true, "external")?;
+    Ok(installed)
+}
+
+#[tauri::command]
+pub fn import_plugin_archive(
+    state: State<'_, AppState>,
+    archive_path: String,
+) -> Result<InstalledExternalPlugin, AppError> {
+    let installed = state.plugins.import_from_archive(Path::new(&archive_path))?;
+    state
+        .db
+        .set_plugin_enabled(&installed.manifest.id, true, "external")?;
+    Ok(installed)
+}
+
+#[tauri::command]
+pub fn uninstall_external_plugin(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> Result<(), AppError> {
+    state.plugins.uninstall(&plugin_id)?;
+    state.db.delete_plugin_state(&plugin_id)?;
+    Ok(())
+}
+
+// --- Sandboxed External Plugin SDK Bridge ---
+
+#[tauri::command]
+pub fn plugin_bridge_call(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plugin_id: String,
+    method: String,
+    params: Value,
+) -> Result<Value, AppError> {
+    state.plugins.ensure_supported(&plugin_id)?;
+    match method.as_str() {
+        "clipboard.readText" => {
+            require_perm(&state, &plugin_id, "clipboard.read")?;
+            let text = state.clipboard.read_text().unwrap_or_default();
+            Ok(Value::String(text))
+        }
+        "clipboard.writeText" => {
+            require_perm(&state, &plugin_id, "clipboard.write")?;
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::Internal("Missing 'text' parameter".to_string()))?;
+            state.clipboard.write_text(text)?;
+            Ok(json!({ "ok": true }))
+        }
+        "storage.get" => {
+            require_perm(&state, &plugin_id, "storage")?;
+            let key = params
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::Internal("Missing 'key' parameter".to_string()))?;
+            let val = state.db.plugin_kv_get(&plugin_id, key)?;
+            Ok(val.unwrap_or(Value::Null))
+        }
+        "storage.set" => {
+            require_perm(&state, &plugin_id, "storage")?;
+            let key = params
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::Internal("Missing 'key' parameter".to_string()))?;
+            let value = params.get("value").cloned().unwrap_or(Value::Null);
+            state.db.plugin_kv_set(&plugin_id, key, &value)?;
+            Ok(json!({ "ok": true }))
+        }
+        "storage.remove" => {
+            require_perm(&state, &plugin_id, "storage")?;
+            let key = params
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::Internal("Missing 'key' parameter".to_string()))?;
+            state.db.plugin_kv_remove(&plugin_id, key)?;
+            Ok(json!({ "ok": true }))
+        }
+        "shell.openUrl" => {
+            require_perm(&state, &plugin_id, "shell.open")?;
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::Internal("Missing 'url' parameter".to_string()))?;
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(AppError::PermissionDenied {
+                    plugin_id,
+                    permission: "shell.open (http/https only)".to_string(),
+                });
+            }
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| AppError::Platform(e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "ui.hideWindow" => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.hide();
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "plugin.getConfig" => {
+            let cfg = state.db.get_plugin_config(&plugin_id)?;
+            Ok(cfg)
+        }
+        "platform.getInfo" => Ok(json!({
+            "os": crate::services::plugin_manager::current_platform(),
+            "arch": std::env::consts::ARCH,
+        })),
+        other => Err(AppError::NotFound(format!("Unknown bridge method: {other}"))),
+    }
+}
+
+fn require_perm(state: &AppState, plugin_id: &str, permission: &str) -> Result<(), AppError> {
+    if !state.plugins.has_permission(plugin_id, permission) {
+        return Err(AppError::PermissionDenied {
+            plugin_id: plugin_id.to_string(),
+            permission: permission.to_string(),
+        });
+    }
+    Ok(())
+}
+
+// --- Application Launcher ---
+
+#[tauri::command]
+pub fn list_apps(state: State<'_, AppState>) -> Result<Vec<AppEntry>, AppError> {
+    state.apps.list_cached()
+}
+
+#[tauri::command]
+pub async fn refresh_apps(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<AppEntry>, AppError> {
+    let apps = std::sync::Arc::clone(&state.apps);
+    let list = tauri::async_runtime::spawn_blocking(move || apps.refresh_index())
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let _ = app.emit("xstarter://apps-updated", ());
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn launch_app(
+    state: State<'_, AppState>,
+    exec_path: String,
+    args: Option<String>,
+    working_dir: Option<String>,
+) -> Result<(), AppError> {
+    state
+        .apps
+        .launch(&exec_path, args.as_deref(), working_dir.as_deref())
+}
+
+#[tauri::command]
+pub fn add_manual_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: ManualAppInput,
+) -> Result<AppEntry, AppError> {
+    let entry = state.apps.add_manual_app(input)?;
+    let _ = app.emit("xstarter://apps-updated", ());
+    Ok(entry)
+}
+
+#[tauri::command]
+pub fn delete_manual_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), AppError> {
+    state.apps.delete_manual_app(&id)?;
+    let _ = app.emit("xstarter://apps-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn read_image_data_url(state: State<'_, AppState>, file_path: String) -> Result<String, AppError> {
+    let target = Path::new(&file_path)
+        .canonicalize()
+        .map_err(|_| AppError::NotFound("Image not found".to_string()))?;
+    // Restrict image reads strictly to our own app data & cache directories
+    let allowed = target.starts_with(&state.data_dir) || target.starts_with(&state.cache_dir);
+    if !allowed {
+        return Err(AppError::NotFound("Image path outside app storage".to_string()));
+    }
+    let bytes = std::fs::read(&target)?;
+    let mime = mime_guess::from_path(&target)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{mime};base64,{encoded}"))
+}
+
+// --- Clipboard ---
+
+#[tauri::command]
+pub fn list_clipboard_items(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    content_type: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<ClipboardItem>, AppError> {
+    state
+        .db
+        .list_clipboard_items(query.as_deref(), content_type.as_deref(), limit.unwrap_or(200))
+}
+
+#[tauri::command]
+pub fn select_clipboard_item(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    state.clipboard.select_item(&id)
+}
+
+#[tauri::command]
+pub fn toggle_pin_clipboard_item(state: State<'_, AppState>, id: String) -> Result<bool, AppError> {
+    state.db.toggle_pin_clipboard_item(&id)
+}
+
+#[tauri::command]
+pub fn delete_clipboard_item(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    if let Some(img) = state.db.delete_clipboard_item(&id)? {
+        remove_files(&[img]);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_clipboard_history(state: State<'_, AppState>) -> Result<(), AppError> {
+    let images = state.db.clear_unpinned_clipboard_items()?;
+    remove_files(&images);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn write_clipboard_text(state: State<'_, AppState>, text: String) -> Result<(), AppError> {
+    state.clipboard.write_text(&text)
+}
+
+// --- System Commands & Usage Stats ---
+
+#[tauri::command]
+pub fn execute_system_command(
+    state: State<'_, AppState>,
+    command: SystemCommandKind,
+) -> Result<(), AppError> {
+    state.platform.execute_system_command(command)
+}
+
+#[tauri::command]
+pub fn open_external_url(app: AppHandle, url: String) -> Result<(), AppError> {
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| AppError::Platform(e.to_string()))
+}
+
+#[tauri::command]
+pub fn record_usage(
+    state: State<'_, AppState>,
+    item_key: String,
+    plugin_id: String,
+) -> Result<(), AppError> {
+    state.db.record_usage(&item_key, &plugin_id)
+}
+
+#[tauri::command]
+pub fn get_usage_stats(state: State<'_, AppState>) -> Result<Vec<UsageStat>, AppError> {
+    state.db.list_usage_stats()
+}

@@ -1,0 +1,19 @@
+{
+  "name": "xstarter-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "pnpm --filter @xstarter/desktop tauri dev",
+    "dev:web": "pnpm --filter @xstarter/desktop dev",
+    "build": "pnpm --filter @xstarter/plugin-sdk build && pnpm --filter @xstarter/desktop build",
+    "build:tauri": "pnpm --filter @xstarter/plugin-sdk build && pnpm --filter @xstarter/desktop tauri build",
+    "build:sdk": "pnpm --filter @xstarter/plugin-sdk build",
+    "build:example": "pnpm --filter @xstarter/example-json-formatter build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  }
+}
