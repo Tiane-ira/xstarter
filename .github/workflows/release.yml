@@ -8,11 +8,15 @@ on:
 
 permissions:
   contents: write
+  attestations: write
+  id-token: write
 
 jobs:
   build-release:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -20,12 +24,22 @@ jobs:
           - name: macOS arm64 (.dmg)
             os: macos-15
             args: '--target aarch64-apple-darwin --bundles dmg'
+            artifact_name: xstarter-macos-arm64
+            artifact_paths: |
+              apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - name: Linux x64 (.deb)
             os: ubuntu-22.04
             args: '--bundles deb'
+            artifact_name: xstarter-linux-x64
+            artifact_paths: |
+              apps/desktop/src-tauri/target/release/bundle/deb/*.deb
           - name: Windows x64 (.exe / .msi)
             os: windows-latest
             args: '--bundles nsis,msi'
+            artifact_name: xstarter-windows-x64
+            artifact_paths: |
+              apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+              apps/desktop/src-tauri/target/release/bundle/msi/*.msi
 
     steps:
       - name: Checkout repository
@@ -71,32 +85,114 @@ jobs:
       - name: Build plugin SDK
         run: pnpm build:sdk
 
-      - name: Build and upload Tauri release artifacts
-        uses: tauri-apps/tauri-action@v0
+      - name: Configure optional macOS signing
+        if: startsWith(matrix.os, 'macos-')
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Optional macOS code signing & notarization (gracefully builds unsigned when unset)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        with:
-          projectPath: apps/desktop
-          tagName: v__VERSION__
-          releaseName: 'xstarter v__VERSION__'
-          releaseBody: |
-            ## 安装包说明
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PWD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          AID: ${{ secrets.APPLE_ID }}
+          APWD: ${{ secrets.APPLE_PASSWORD }}
+          ATEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$CERT" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<EOF_APPLE_CERT"
+              printf '%s\n' "$CERT"
+              echo "EOF_APPLE_CERT"
+              echo "APPLE_CERTIFICATE_PASSWORD=$CERT_PWD"
+              echo "APPLE_SIGNING_IDENTITY=$SIGN_ID"
+              echo "APPLE_ID=$AID"
+              echo "APPLE_PASSWORD=$APWD"
+              echo "APPLE_TEAM_ID=$ATEAM"
+            } >> "$GITHUB_ENV"
+          else
+            echo "No APPLE_CERTIFICATE secret configured; building unsigned macOS .dmg."
+          fi
 
-            - **macOS (Apple Silicon arm64)**: 下载 `*_aarch64.dmg`。若当前版本未配置 Apple 签名公证，首次打开如遇“无法验证开发者/已损坏”提示，请在终端执行：
-              ```bash
-              xattr -cr /Applications/xstarter.app
-              ```
-            - **Linux (Debian / Ubuntu x64)**: 下载 `*_amd64.deb` 并执行 `sudo apt install ./xstarter_*.deb`。
-              - X11 会话原生支持全局快捷键（默认 `Alt+Space` / `Ctrl+Shift+V`）。
-              - Wayland 会话请在桌面环境的系统快捷键中绑定 `xstarter --toggle` 与 `xstarter --clipboard`。
-            - **Windows (x64)**: 下载 `*-setup.exe` 或 `*.msi`。
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+      - name: Build Tauri bundle
+        shell: bash
+        run: pnpm --filter @xstarter/desktop tauri build ${{ matrix.args }}
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_paths }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release with GitHub CLI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            VERSION="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+            TAG="v${VERSION}"
+          fi
+
+          mapfile -t ASSETS < <(find release-assets -type f | sort)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "::error::No installer artifacts found under release-assets/"
+            exit 1
+          fi
+
+          echo "Publishing release ${TAG} with ${#ASSETS[@]} asset(s):"
+          printf '  - %s\n' "${ASSETS[@]}"
+
+          cat <<'EOF' > /tmp/release-notes.md
+          ## 安装包说明
+
+          - **macOS (Apple Silicon arm64)**: 下载 `*_aarch64.dmg`。若当前版本未配置 Apple 签名公证，首次打开如遇“无法验证开发者/已损坏”提示，请在终端执行：
+            ```bash
+            xattr -cr /Applications/xstarter.app
+            ```
+          - **Linux (Debian / Ubuntu x64)**: 下载 `*_amd64.deb` 并执行 `sudo apt install ./xstarter_*.deb`。
+            - X11 会话原生支持全局快捷键（默认 `Alt+Space` / `Ctrl+Shift+V`）。
+            - Wayland 会话请在桌面环境的系统快捷键中绑定 `xstarter --toggle` 与 `xstarter --clipboard`。
+          - **Windows (x64)**: 下载 `*-setup.exe` 或 `*.msi`。
+          EOF
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading assets and ensuring it is published..."
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "${{ github.repository }}" --clobber
+            gh release edit "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "xstarter ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              --draft=false
+          else
+            echo "Creating draft release ${TAG} and uploading all platform assets..."
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "${{ github.repository }}" \
+              --title "xstarter ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              --draft
+            echo "Publishing release ${TAG}..."
+            gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false
+          fi
