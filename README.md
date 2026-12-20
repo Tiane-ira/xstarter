@@ -6,7 +6,7 @@
 
 - **轻量跨平台底座（Windows / macOS arm64 / Linux `.deb`）**：Rust 后端 + React 前端，采用 `PlatformAdapter` trait 抽象三端能力，默认主唤醒快捷键 `Alt+Space`（macOS 展示为 `⌥Space`），支持自定义快捷键、开机自启、系统托盘与失焦自动隐藏。
   - **macOS (Apple Silicon)**：菜单栏 Accessory 启动器模式（隐藏 Dock / Cmd+Tab）、支持全屏 Space 悬浮、读取 `Info.plist` 中英文名并通过 AppKit 提取真实应用图标。
-  - **Linux (Debian/Ubuntu `.deb`)**：支持 XDG / Flatpak / Snap 应用与主题图标缓存、多桌面环境系统命令回退；X11 原生全局快捷键与剪贴板持久化，Wayland 支持 `wayland-data-control` 剪贴板及单实例 CLI 唤醒命令（`xstarter --toggle` / `xstarter --clipboard`）。
+  - **Linux (Debian/Ubuntu `.deb` & 用户空间 Runtime)**：支持 XDG / Flatpak / Snap、用户空间 `apt-local` / `runtime` 前缀自动探测（兼顾宿主机与用户空间 `.desktop` / 图标扫描、前缀重映射、进程环境隔离与开机自启兼容）及多桌面环境系统命令回退；X11 原生全局快捷键与剪贴板持久化，Wayland 支持 `wayland-data-control` 剪贴板及单实例 CLI 唤醒命令（`xstarter --toggle` / `xstarter --clipboard`）。
 - **双模式插件系统与自主平台控制**：
   - **搜索列表模式（Inline）**：在主搜索框实时聚合返回结果项并回车执行。
   - **自定义视图模式（Custom View）**：进入插件后在主窗口渲染独立面板。

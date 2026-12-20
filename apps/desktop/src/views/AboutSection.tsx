@@ -1,20 +1,27 @@
-import { useEffect, useId, useState } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  AlertCircle,
+  Bug,
+  Check,
   CheckCircle2,
+  ClipboardList,
   Copy,
   Download,
   ExternalLink,
-  Info,
+  FolderOpen,
+  GitBranch,
   RefreshCw,
-  RotateCcw,
-  Sparkles,
+  Tag,
 } from 'lucide-react';
+import appIconUrl from '../../src-tauri/icons/128x128.png';
 import { ipc, type AppInfo, type AppSettings } from '../core/ipc/client';
+import { formatPlatformDisplayName } from '../core/platform';
 import {
   checkForUpdates,
+  DEFAULT_ISSUES_URL,
   DEFAULT_RELEASES_PAGE_URL,
-  DEFAULT_UPDATE_FEED_URL,
-  resolveUpdateFeedUrl,
+  DEFAULT_REPO_URL,
+  formatFileSize,
   type UpdateCheckOutcome,
 } from '../core/updater';
 
@@ -23,8 +30,7 @@ interface AboutSectionProps {
   appInfo?: AppInfo | null;
   updateOutcome?: UpdateCheckOutcome | null;
   checkingUpdate?: boolean;
-  onCheckUpdates?: (overrideFeedUrl?: string) => Promise<UpdateCheckOutcome>;
-  onUpdateSettings: (next: AppSettings) => Promise<void>;
+  onCheckUpdates?: () => Promise<UpdateCheckOutcome>;
   showToast: (msg: string) => void;
 }
 
@@ -35,16 +41,27 @@ function formatErrorMessage(
   switch (outcome.code) {
     case 'no-release':
       return isZh
-        ? '暂未检测到已发布的正式版本，请稍后再试或前往 GitHub Releases 查看'
+        ? '暂未检测到已发布的正式版本，请稍后再试或前往 GitHub Releases 查看。'
         : 'No published release found yet. Try again later or check GitHub Releases.';
-    case 'rate-limit':
+    case 'rate-limit': {
+      const mins = outcome.retryAfterSec ? Math.max(1, Math.ceil(outcome.retryAfterSec / 60)) : null;
+      if (mins) {
+        return isZh
+          ? `GitHub API 访问频率受限，约 ${mins} 分钟后再试，或直接前往 Releases 查看。`
+          : `GitHub API rate limit reached. Try again in ~${mins} min or open GitHub Releases.`;
+      }
       return isZh
-        ? 'GitHub API 访问频率受限，请稍后再试'
-        : 'GitHub API rate limit exceeded. Please try again later.';
-    case 'invalid-url':
+        ? 'GitHub API 访问频率受限，请稍后再试或直接前往 Releases 查看。'
+        : 'GitHub API rate limit exceeded. Try again later or open GitHub Releases.';
+    }
+    case 'timeout':
       return isZh
-        ? '更新源地址格式无效，需以 https:// 或 http:// 开头'
-        : 'Invalid update feed URL: must start with https:// or http://';
+        ? '检查更新超时，请检查网络连接或代理设置后重试。'
+        : 'Update check timed out. Check your network or proxy and try again.';
+    case 'parse':
+      return isZh
+        ? 'GitHub Releases 返回的数据格式异常，请稍后重试。'
+        : 'Unexpected response from GitHub Releases. Please try again later.';
     case 'network':
       return isZh
         ? `网络连接失败，请检查网络或代理设置（${outcome.message}）`
@@ -69,31 +86,113 @@ function formatPublishedDate(raw?: string, locale?: string): string | null {
   }
 }
 
+function formatCheckedTime(timestamp?: number, locale?: string): string | null {
+  if (!timestamp) return null;
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return null;
+  try {
+    return new Intl.DateTimeFormat(locale || undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toTimeString().slice(0, 5);
+  }
+}
+
+function renderInlineMarkdown(text: string): ReactNode[] {
+  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
+function ReleaseNotes({ notes }: { notes: string }) {
+  const lines = notes.replace(/\r\n/g, '\n').trim().split('\n');
+  const blocks: ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i] ?? '';
+    const trimmed = line.trim();
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+    if (trimmed.startsWith('```')) {
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !(lines[i] ?? '').trim().startsWith('```')) {
+        codeLines.push(lines[i] ?? '');
+        i++;
+      }
+      i++; // skip closing fence
+      blocks.push(
+        <pre key={`code-${i}`} className="release-notes-code">
+          <code>{codeLines.join('\n')}</code>
+        </pre>,
+      );
+      continue;
+    }
+    const heading = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (heading) {
+      blocks.push(
+        <h4 key={`h-${i}`} className="release-notes-heading">
+          {renderInlineMarkdown(heading[1])}
+        </h4>,
+      );
+      i++;
+      continue;
+    }
+    if (/^[-*]\s+/.test(trimmed)) {
+      const items: ReactNode[] = [];
+      while (i < lines.length && /^[-*]\s+/.test((lines[i] ?? '').trim())) {
+        const content = (lines[i] ?? '').trim().replace(/^[-*]\s+/, '');
+        items.push(<li key={`li-${i}`}>{renderInlineMarkdown(content)}</li>);
+        i++;
+      }
+      blocks.push(
+        <ul key={`ul-${i}`} className="release-notes-list">
+          {items}
+        </ul>,
+      );
+      continue;
+    }
+    blocks.push(
+      <p key={`p-${i}`} className="release-notes-para">
+        {renderInlineMarkdown(trimmed)}
+      </p>,
+    );
+    i++;
+  }
+
+  return <div className="update-notes">{blocks}</div>;
+}
+
 export function AboutSection({
   settings,
   appInfo: initialAppInfo,
   updateOutcome: sharedOutcome,
   checkingUpdate: sharedChecking,
   onCheckUpdates,
-  onUpdateSettings,
   showToast,
 }: AboutSectionProps) {
   const isZh = settings.language === 'zh-CN';
   const [appInfo, setAppInfo] = useState<AppInfo | null>(initialAppInfo ?? null);
-  const [feedUrl, setFeedUrl] = useState(resolveUpdateFeedUrl(settings.updateFeedUrl));
   const [localChecking, setLocalChecking] = useState(false);
   const [localOutcome, setLocalOutcome] = useState<UpdateCheckOutcome | null>(null);
-  const [feedOpen, setFeedOpen] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const feedInputId = useId();
-  const feedHintId = useId();
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const checking = sharedChecking ?? localChecking;
   const outcome = sharedOutcome !== undefined ? sharedOutcome : localOutcome;
-
-  useEffect(() => {
-    setFeedUrl(resolveUpdateFeedUrl(settings.updateFeedUrl));
-  }, [settings.updateFeedUrl]);
 
   useEffect(() => {
     if (initialAppInfo) {
@@ -103,81 +202,120 @@ export function AboutSection({
     void ipc.getAppInfo().then(setAppInfo);
   }, [initialAppInfo]);
 
-  const effectiveFeedUrl = resolveUpdateFeedUrl(feedUrl);
-  const isCustomFeed = effectiveFeedUrl !== DEFAULT_UPDATE_FEED_URL;
-
-  const handleSaveFeedUrl = async () => {
-    const nextUrl = resolveUpdateFeedUrl(feedUrl);
-    setFeedUrl(nextUrl);
-    if (nextUrl === resolveUpdateFeedUrl(settings.updateFeedUrl) && settings.updateFeedUrl.trim()) {
-      return;
-    }
-    await onUpdateSettings({ ...settings, updateFeedUrl: nextUrl });
-    showToast(isZh ? '已保存更新源' : 'Update feed saved');
-  };
-
-  const handleResetFeedUrl = async () => {
-    setFeedUrl(DEFAULT_UPDATE_FEED_URL);
-    await onUpdateSettings({ ...settings, updateFeedUrl: DEFAULT_UPDATE_FEED_URL });
-    showToast(isZh ? '已恢复官方默认更新源' : 'Reset to official update feed');
-  };
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const handleCheckUpdate = async () => {
-    const nextUrl = resolveUpdateFeedUrl(feedUrl);
-    setFeedUrl(nextUrl);
-    if (nextUrl !== settings.updateFeedUrl.trim()) {
-      await onUpdateSettings({ ...settings, updateFeedUrl: nextUrl });
-    }
-
+    let res: UpdateCheckOutcome;
     if (onCheckUpdates) {
-      const res = await onCheckUpdates(nextUrl);
-      if (res.status === 'error' && res.code === 'invalid-url') {
-        setFeedOpen(true);
+      res = await onCheckUpdates();
+    } else {
+      const currentVersion = appInfo?.version ?? '0.1.0';
+      setLocalChecking(true);
+      try {
+        res = await checkForUpdates(
+          currentVersion,
+          appInfo ? { os: appInfo.os, arch: appInfo.arch } : undefined,
+        );
+        setLocalOutcome(res);
+      } finally {
+        setLocalChecking(false);
       }
-      return;
     }
 
-    const currentVersion = appInfo?.version ?? '0.1.0';
-    setLocalChecking(true);
-    try {
-      const res = await checkForUpdates(
-        currentVersion,
-        nextUrl,
-        appInfo ? { os: appInfo.os, arch: appInfo.arch } : undefined,
-      );
-      setLocalOutcome(res);
-      if (res.status === 'error' && res.code === 'invalid-url') {
-        setFeedOpen(true);
-      }
-    } finally {
-      setLocalChecking(false);
+    if (res.status === 'up-to-date') {
+      showToast(isZh ? `已是最新版本 v${res.currentVersion}` : `Up to date (v${res.currentVersion})`);
     }
   };
 
-  const copyPath = async (val?: string) => {
-    if (!val) return;
-    await ipc.writeClipboardText(val);
-    showToast(isZh ? '已复制路径' : 'Path copied');
+  const triggerCopy = async (key: string, text: string | undefined, okMsg: string) => {
+    if (!text) return;
+    try {
+      await ipc.writeClipboardText(text);
+      setCopiedKey(key);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1800);
+      showToast(okMsg);
+    } catch {
+      showToast(isZh ? '复制失败' : 'Copy failed');
+    }
+  };
+
+  const handleOpenDir = async (kind: 'data' | 'plugins') => {
+    try {
+      await ipc.openAppDir(kind);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const formatSessionLabel = (session?: string | null) => {
+    if (!session) return null;
+    if (session.toLowerCase() === 'wayland') return 'Wayland';
+    if (session.toLowerCase() === 'x11') return 'X11';
+    return session;
+  };
+
+  const platformDisplay = appInfo
+    ? [
+        `${formatPlatformDisplayName(appInfo.os)} (${appInfo.arch})`,
+        formatSessionLabel(appInfo.sessionType),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '—';
+
+  const copyDiagnostics = () => {
+    const lines = [
+      `xstarter: v${appInfo?.version ?? '0.1.0'}`,
+      `Platform: ${platformDisplay}`,
+      `Tauri: v${appInfo?.tauriVersion ?? '2.x'}`,
+      ...(appInfo?.runtimePrefix ? [`Runtime: ${appInfo.runtimePrefix}`] : []),
+    ];
+    void triggerCopy(
+      'diagnostics',
+      lines.join('\n'),
+      isZh ? '已复制环境诊断信息' : 'Diagnostics copied',
+    );
   };
 
   const publishedDateLabel =
     outcome?.status === 'available'
       ? formatPublishedDate(outcome.release.publishedAt, settings.language)
       : null;
+  const assetSizeLabel =
+    outcome?.status === 'available' ? formatFileSize(outcome.release.assetSize) : null;
+  const checkedTimeLabel = outcome ? formatCheckedTime(outcome.checkedAt, settings.language) : null;
 
   return (
     <div className="settings-section">
+      {/* Hero & Primary Update Action */}
       <div className="about-hero">
-        <div className="about-logo" aria-hidden="true">
-          <Sparkles size={22} />
-        </div>
+        <img
+          src={appIconUrl}
+          alt=""
+          aria-hidden="true"
+          className="about-logo"
+          width={46}
+          height={46}
+          draggable={false}
+        />
         <div className="about-hero-text">
           <div className="about-title-row">
             <h2 className="section-title">{appInfo?.name ?? 'xstarter'}</h2>
             <span className="version-pill">v{appInfo?.version ?? '0.1.0'}</span>
           </div>
           <p className="section-desc">
-            {isZh ? '轻量级效率启动器' : 'Lightweight extensible launcher'}
+            {isZh ? '轻量级跨平台效率启动器' : 'Lightweight extensible desktop launcher'}
+            {checkedTimeLabel && (
+              <span className="about-checked-time">
+                {' · '}
+                {isZh ? `上次检查 ${checkedTimeLabel}` : `Checked at ${checkedTimeLabel}`}
+              </span>
+            )}
           </p>
         </div>
         <button
@@ -193,13 +331,14 @@ export function AboutSection({
         </button>
       </div>
 
+      {/* Update Outcome Banners */}
       {outcome?.status === 'up-to-date' && (
         <div className="update-banner success" role="status" aria-live="polite">
           <CheckCircle2 size={15} aria-hidden="true" />
           <span className="update-banner-text">
             {isZh
-              ? `已是最新版本 v${outcome.currentVersion}`
-              : `Up to date (v${outcome.currentVersion})`}
+              ? `当前已是最新版本 v${outcome.currentVersion}`
+              : `You're up to date (v${outcome.currentVersion})`}
           </span>
           <button
             type="button"
@@ -225,10 +364,15 @@ export function AboutSection({
                     ? `发现新版本 v${outcome.release.version}`
                     : `v${outcome.release.version} available`}
                 </strong>
+                <span className="update-version-diff">
+                  v{outcome.currentVersion} → v{outcome.release.version}
+                </span>
               </div>
-              {(outcome.release.assetName || publishedDateLabel) && (
+              {(outcome.release.assetName || assetSizeLabel || publishedDateLabel) && (
                 <span className="update-meta">
-                  {[outcome.release.assetName, publishedDateLabel].filter(Boolean).join(' · ')}
+                  {[outcome.release.assetName, assetSizeLabel, publishedDateLabel]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </span>
               )}
             </div>
@@ -241,131 +385,194 @@ export function AboutSection({
                     onClick={() => void ipc.openExternalUrl(outcome.release.releasePageUrl!)}
                   >
                     <ExternalLink size={13} aria-hidden="true" />
-                    <span>{isZh ? '更新日志' : 'Release Notes'}</span>
+                    <span>{isZh ? '发布页' : 'Release Page'}</span>
                   </button>
                 )}
-              {outcome.release.downloadUrl && (
+              {(outcome.release.downloadUrl || outcome.release.releasePageUrl) && (
                 <button
                   type="button"
                   className="btn-primary btn-sm"
-                  onClick={() => void ipc.openExternalUrl(outcome.release.downloadUrl)}
+                  onClick={() =>
+                    void ipc.openExternalUrl(
+                      outcome.release.downloadUrl || outcome.release.releasePageUrl!,
+                    )
+                  }
                 >
                   <Download size={13} aria-hidden="true" />
-                  <span>{isZh ? '下载安装包' : 'Download'}</span>
+                  <span>
+                    {outcome.release.assetName
+                      ? isZh
+                        ? '下载安装包'
+                        : 'Download'
+                      : isZh
+                        ? '前往下载'
+                        : 'Open Download'}
+                  </span>
                 </button>
               )}
             </div>
           </div>
-          {outcome.release.notes && <pre className="update-notes">{outcome.release.notes}</pre>}
+          {outcome.release.notes.trim() && <ReleaseNotes notes={outcome.release.notes} />}
         </div>
       )}
 
       {outcome?.status === 'error' && (
         <div className="update-banner error" role="alert">
-          <Info size={15} aria-hidden="true" />
+          <AlertCircle size={15} aria-hidden="true" className="update-banner-icon" />
           <span className="update-banner-text">{formatErrorMessage(outcome, isZh)}</span>
-          {outcome.code === 'no-release' && (
+          <div className="update-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              disabled={checking}
+              onClick={() => void handleCheckUpdate()}
+            >
+              <RefreshCw size={12} className={checking ? 'spin' : ''} aria-hidden="true" />
+              <span>{isZh ? '重试' : 'Retry'}</span>
+            </button>
             <button
               type="button"
               className="btn-secondary btn-sm"
               onClick={() => void ipc.openExternalUrl(DEFAULT_RELEASES_PAGE_URL)}
             >
               <ExternalLink size={12} aria-hidden="true" />
-              <span>GitHub</span>
+              <span>Releases</span>
             </button>
-          )}
+          </div>
         </div>
       )}
 
-      <details
-        className="xs-disclosure"
-        open={feedOpen}
-        onToggle={(e) => setFeedOpen(e.currentTarget.open)}
-      >
-        <summary>{isZh ? '更新源设置' : 'Update Feed'}</summary>
-        <div className="xs-disclosure-body">
-          <label htmlFor={feedInputId} className="feed-field-label">
-            {isZh ? '更新检查地址（GitHub Releases API 或自定义 JSON）' : 'Update Feed URL'}
-          </label>
-          <p id={feedHintId} className="feed-field-hint">
-            {isZh
-              ? '默认连接官方 GitHub Releases；留空保存将自动恢复默认地址。'
-              : 'Defaults to the official GitHub Releases API; save empty to restore default.'}
-          </p>
-          <div className="inline-form-row">
-            <input
-              id={feedInputId}
-              type="url"
-              className="text-input"
-              aria-describedby={feedHintId}
-              value={feedUrl}
-              placeholder={DEFAULT_UPDATE_FEED_URL}
-              onChange={(e) => setFeedUrl(e.target.value)}
-              onBlur={() => void handleSaveFeedUrl()}
-            />
-            <button
-              type="button"
-              className="btn-secondary btn-sm"
-              onClick={() => void handleSaveFeedUrl()}
-            >
-              {isZh ? '保存' : 'Save'}
-            </button>
-            {isCustomFeed && (
-              <button
-                type="button"
-                className="btn-secondary btn-sm"
-                title={isZh ? '恢复官方默认更新源' : 'Reset to default'}
-                onClick={() => void handleResetFeedUrl()}
-              >
-                <RotateCcw size={12} aria-hidden="true" />
-                <span>{isZh ? '默认' : 'Reset'}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      </details>
+      {/* Quick External Links */}
+      <div className="about-links" aria-label={isZh ? '项目链接' : 'Project links'}>
+        <button
+          type="button"
+          className="about-link-btn"
+          onClick={() => void ipc.openExternalUrl(DEFAULT_REPO_URL)}
+        >
+          <GitBranch size={13} aria-hidden="true" />
+          <span>GitHub</span>
+          <ExternalLink size={11} className="about-link-ext" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="about-link-btn"
+          onClick={() => void ipc.openExternalUrl(DEFAULT_RELEASES_PAGE_URL)}
+        >
+          <Tag size={13} aria-hidden="true" />
+          <span>{isZh ? '版本发布' : 'Releases'}</span>
+          <ExternalLink size={11} className="about-link-ext" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="about-link-btn"
+          onClick={() => void ipc.openExternalUrl(DEFAULT_ISSUES_URL)}
+        >
+          <Bug size={13} aria-hidden="true" />
+          <span>{isZh ? '反馈问题' : 'Report Issue'}</span>
+          <ExternalLink size={11} className="about-link-ext" aria-hidden="true" />
+        </button>
+      </div>
 
-      <details className="xs-disclosure">
+      {/* Environment & Local Directories */}
+      <details className="xs-disclosure" open>
         <summary>{isZh ? '环境与目录' : 'Environment & Paths'}</summary>
         <div className="xs-disclosure-body">
           <dl className="info-grid">
-            <dt>{isZh ? '平台' : 'Platform'}</dt>
-            <dd className="mono-text">
-              {appInfo
-                ? `${appInfo.os} (${appInfo.arch})${appInfo.sessionType ? ` · ${appInfo.sessionType}` : ''}`
-                : '—'}
+            <dt>{isZh ? '运行平台' : 'Platform'}</dt>
+            <dd className="info-path-row">
+              <span className="mono-text">{platformDisplay}</span>
+              <button
+                type="button"
+                className="btn-secondary btn-sm copy-feedback-btn"
+                data-copied={copiedKey === 'diagnostics' ? '' : undefined}
+                onClick={copyDiagnostics}
+              >
+                {copiedKey === 'diagnostics' ? (
+                  <Check size={12} aria-hidden="true" />
+                ) : (
+                  <ClipboardList size={12} aria-hidden="true" />
+                )}
+                <span>
+                  {copiedKey === 'diagnostics'
+                    ? isZh
+                      ? '已复制'
+                      : 'Copied'
+                    : isZh
+                      ? '复制诊断信息'
+                      : 'Copy Info'}
+                </span>
+              </button>
             </dd>
 
             <dt>Tauri</dt>
             <dd className="mono-text">v{appInfo?.tauriVersion ?? '2.x'}</dd>
 
-            <dt>{isZh ? '发布页' : 'Releases'}</dt>
-            <dd className="info-path-row">
-              <span className="mono-text">{DEFAULT_RELEASES_PAGE_URL}</span>
-              <button
-                type="button"
-                className="btn-icon row-reveal-action"
-                title={isZh ? '打开 GitHub Releases' : 'Open GitHub Releases'}
-                aria-label={isZh ? '打开 GitHub Releases 页面' : 'Open GitHub Releases page'}
-                onClick={() => void ipc.openExternalUrl(DEFAULT_RELEASES_PAGE_URL)}
-              >
-                <ExternalLink size={12} aria-hidden="true" />
-              </button>
-            </dd>
+            {appInfo?.runtimePrefix && (
+              <>
+                <dt>{isZh ? '用户空间' : 'Runtime'}</dt>
+                <dd className="info-path-row">
+                  <span className="mono-text">{appInfo.runtimePrefix}</span>
+                  <div className="info-row-actions">
+                    <button
+                      type="button"
+                      className="btn-icon row-reveal-action"
+                      data-copied={copiedKey === 'runtimePrefix' ? '' : undefined}
+                      title={isZh ? '复制路径' : 'Copy path'}
+                      aria-label={isZh ? '复制用户空间路径' : 'Copy runtime prefix path'}
+                      onClick={() =>
+                        void triggerCopy(
+                          'runtimePrefix',
+                          appInfo.runtimePrefix ?? undefined,
+                          isZh ? '已复制用户空间路径' : 'Runtime path copied',
+                        )
+                      }
+                    >
+                      {copiedKey === 'runtimePrefix' ? (
+                        <Check size={13} aria-hidden="true" />
+                      ) : (
+                        <Copy size={12} aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </dd>
+              </>
+            )}
 
             <dt>{isZh ? '数据目录' : 'Data'}</dt>
             <dd className="info-path-row">
               <span className="mono-text">{appInfo?.dataDir || '—'}</span>
               {appInfo?.dataDir && (
-                <button
-                  type="button"
-                  className="btn-icon row-reveal-action"
-                  title={isZh ? '复制路径' : 'Copy path'}
-                  aria-label={isZh ? '复制数据目录路径' : 'Copy data directory path'}
-                  onClick={() => void copyPath(appInfo.dataDir)}
-                >
-                  <Copy size={12} aria-hidden="true" />
-                </button>
+                <div className="info-row-actions">
+                  <button
+                    type="button"
+                    className="btn-icon row-reveal-action"
+                    title={isZh ? '打开数据目录' : 'Open data folder'}
+                    aria-label={isZh ? '打开数据目录' : 'Open data folder'}
+                    onClick={() => void handleOpenDir('data')}
+                  >
+                    <FolderOpen size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-icon row-reveal-action"
+                    data-copied={copiedKey === 'dataDir' ? '' : undefined}
+                    title={isZh ? '复制路径' : 'Copy path'}
+                    aria-label={isZh ? '复制数据目录路径' : 'Copy data directory path'}
+                    onClick={() =>
+                      void triggerCopy(
+                        'dataDir',
+                        appInfo.dataDir,
+                        isZh ? '已复制数据目录路径' : 'Data path copied',
+                      )
+                    }
+                  >
+                    {copiedKey === 'dataDir' ? (
+                      <Check size={13} aria-hidden="true" />
+                    ) : (
+                      <Copy size={12} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               )}
             </dd>
 
@@ -373,15 +580,37 @@ export function AboutSection({
             <dd className="info-path-row">
               <span className="mono-text">{appInfo?.pluginsDir || '—'}</span>
               {appInfo?.pluginsDir && (
-                <button
-                  type="button"
-                  className="btn-icon row-reveal-action"
-                  title={isZh ? '复制路径' : 'Copy path'}
-                  aria-label={isZh ? '复制插件目录路径' : 'Copy plugins directory path'}
-                  onClick={() => void copyPath(appInfo.pluginsDir)}
-                >
-                  <Copy size={12} aria-hidden="true" />
-                </button>
+                <div className="info-row-actions">
+                  <button
+                    type="button"
+                    className="btn-icon row-reveal-action"
+                    title={isZh ? '打开插件目录' : 'Open plugins folder'}
+                    aria-label={isZh ? '打开插件目录' : 'Open plugins folder'}
+                    onClick={() => void handleOpenDir('plugins')}
+                  >
+                    <FolderOpen size={13} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-icon row-reveal-action"
+                    data-copied={copiedKey === 'pluginsDir' ? '' : undefined}
+                    title={isZh ? '复制路径' : 'Copy path'}
+                    aria-label={isZh ? '复制插件目录路径' : 'Copy plugins directory path'}
+                    onClick={() =>
+                      void triggerCopy(
+                        'pluginsDir',
+                        appInfo.pluginsDir,
+                        isZh ? '已复制插件目录路径' : 'Plugins path copied',
+                      )
+                    }
+                  >
+                    {copiedKey === 'pluginsDir' ? (
+                      <Check size={13} aria-hidden="true" />
+                    ) : (
+                      <Copy size={12} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               )}
             </dd>
           </dl>

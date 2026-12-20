@@ -41,7 +41,7 @@ interface SettingsViewProps {
   onReloadPlugins: () => Promise<void>;
   updateOutcome: UpdateCheckOutcome | null;
   checkingUpdate: boolean;
-  onCheckUpdates: (overrideFeedUrl?: string) => Promise<UpdateCheckOutcome>;
+  onCheckUpdates: () => Promise<UpdateCheckOutcome>;
   showToast: (msg: string) => void;
 }
 
@@ -774,7 +774,6 @@ export function SettingsView({
             updateOutcome={updateOutcome}
             checkingUpdate={checkingUpdate}
             onCheckUpdates={onCheckUpdates}
-            onUpdateSettings={onUpdateSettings}
             showToast={showToast}
           />
         )}

@@ -73,6 +73,7 @@ impl Database {
                 name TEXT NOT NULL,
                 keywords TEXT NOT NULL DEFAULT '',
                 exec_path TEXT NOT NULL,
+                target_path TEXT,
                 args TEXT,
                 working_dir TEXT,
                 icon_path TEXT,
@@ -89,6 +90,18 @@ impl Database {
             );
             ",
         )?;
+        // Lightweight schema migration for existing databases missing target_path
+        let has_target_path: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(app_entries)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect::<Vec<_>>();
+            cols.iter().any(|c| c == "target_path")
+        };
+        if !has_target_path {
+            conn.execute("ALTER TABLE app_entries ADD COLUMN target_path TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -422,8 +435,8 @@ impl Database {
         tx.execute("DELETE FROM app_entries WHERE source != 'manual'", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO app_entries (id, name, keywords, exec_path, args, working_dir, icon_path, source, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT OR REPLACE INTO app_entries (id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             for entry in entries {
                 stmt.execute(params![
@@ -431,6 +444,7 @@ impl Database {
                     entry.name,
                     entry.keywords,
                     entry.exec_path,
+                    entry.target_path,
                     entry.args,
                     entry.working_dir,
                     entry.icon_path,
@@ -446,13 +460,14 @@ impl Database {
     pub fn upsert_manual_app(&self, entry: &AppEntry) -> Result<(), AppError> {
         let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
         conn.execute(
-            "INSERT OR REPLACE INTO app_entries (id, name, keywords, exec_path, args, working_dir, icon_path, source, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'manual', ?8)",
+            "INSERT OR REPLACE INTO app_entries (id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'manual', ?9)",
             params![
                 entry.id,
                 entry.name,
                 entry.keywords,
                 entry.exec_path,
+                entry.target_path,
                 entry.args,
                 entry.working_dir,
                 entry.icon_path,
@@ -474,7 +489,7 @@ impl Database {
     pub fn list_apps(&self) -> Result<Vec<AppEntry>, AppError> {
         let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, keywords, exec_path, args, working_dir, icon_path, source, updated_at
+            "SELECT id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, updated_at
              FROM app_entries ORDER BY name COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -483,11 +498,12 @@ impl Database {
                 name: row.get(1)?,
                 keywords: row.get(2)?,
                 exec_path: row.get(3)?,
-                args: row.get(4)?,
-                working_dir: row.get(5)?,
-                icon_path: row.get(6)?,
-                source: row.get(7)?,
-                updated_at: row.get(8)?,
+                target_path: row.get(4)?,
+                args: row.get(5)?,
+                working_dir: row.get(6)?,
+                icon_path: row.get(7)?,
+                source: row.get(8)?,
+                updated_at: row.get(9)?,
             })
         })?;
         let mut items = Vec::new();

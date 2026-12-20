@@ -12,12 +12,14 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@oddbird/popover-polyfill": "^0.7.3",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-autostart": "^2.3.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "@tauri-apps/plugin-global-shortcut": "^2.2.0",
     "@tauri-apps/plugin-opener": "^2.2.0",
     "@xstarter/plugin-sdk": "workspace:*",
+    "interestfor": "^1.0.14",
     "lucide-react": "^0.511.0",
     "pinyin-pro": "^3.26.0",
     "react": "^19.1.0",

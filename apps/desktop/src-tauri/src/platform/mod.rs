@@ -9,6 +9,8 @@ pub mod windows;
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(any(target_os = "linux", test))]
+pub mod linux_runtime;
 
 pub trait PlatformAdapter: Send + Sync {
     fn scan_system_apps(&self, icon_cache_dir: &Path) -> Result<Vec<AppEntry>, AppError>;
@@ -68,6 +70,19 @@ pub fn detect_session_type() -> Option<String> {
 /// On Linux Wayland, global shortcut grabbing is blocked by compositor security policy.
 pub fn is_global_shortcut_supported() -> bool {
     detect_session_type().as_deref() != Some("wayland")
+}
+
+/// Returns the detected user-space runtime prefix on Linux (e.g. `~/runtime` when installed
+/// via `apt-local`), or None on system installs / Windows / macOS.
+pub fn detect_runtime_prefix() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::detect_self_runtime_prefix().map(|p| p.to_string_lossy().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Parse a command-line argument string respecting single/double quotes and backslash escapes.

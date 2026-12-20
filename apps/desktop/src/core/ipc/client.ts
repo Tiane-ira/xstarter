@@ -8,7 +8,6 @@ import {
   type ColorSchemeMode,
   type ThemePresetId,
 } from '../theme';
-import { DEFAULT_UPDATE_FEED_URL } from '../updater';
 
 export interface AppSettings {
   hotkey: string;
@@ -18,7 +17,6 @@ export interface AppSettings {
   themePreset: ThemePresetId;
   language: 'zh-CN' | 'en-US';
   registryUrls: string[];
-  updateFeedUrl: string;
 }
 
 export interface AppInfo {
@@ -31,6 +29,7 @@ export interface AppInfo {
   pluginsDir: string;
   sessionType?: string | null;
   globalShortcutsSupported: boolean;
+  runtimePrefix?: string | null;
 }
 
 export interface InstalledExternalPlugin {
@@ -67,6 +66,7 @@ export interface AppEntry {
   name: string;
   keywords: string;
   execPath: string;
+  targetPath?: string | null;
   args?: string | null;
   workingDir?: string | null;
   iconPath?: string | null;
@@ -102,7 +102,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   themePreset: DEFAULT_THEME_PRESET,
   language: 'zh-CN',
   registryUrls: [],
-  updateFeedUrl: DEFAULT_UPDATE_FEED_URL,
 };
 
 export const ipc = {
@@ -118,6 +117,7 @@ export const ipc = {
         pluginsDir: '',
         sessionType: null,
         globalShortcutsSupported: true,
+        runtimePrefix: null,
       };
     }
     return invoke<AppInfo>('get_app_info');
@@ -296,6 +296,11 @@ export const ipc = {
       return;
     }
     await invoke('open_external_url', { url });
+  },
+
+  async openAppDir(kind: 'data' | 'plugins'): Promise<void> {
+    if (!isTauriEnv()) return;
+    await invoke('open_app_dir', { kind });
   },
 
   async recordUsage(itemKey: string, pluginId: string): Promise<void> {

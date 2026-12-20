@@ -7,6 +7,7 @@ export interface LauncherActionItem {
   pluginId: string;
   title: string;
   subtitle?: string;
+  tooltip?: string;
   badge?: string;
   iconType?: 'app' | 'calculator' | 'clipboard' | 'system' | 'web' | 'settings' | 'plugin';
   iconPath?: string | null;

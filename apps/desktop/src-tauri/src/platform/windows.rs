@@ -10,25 +10,56 @@ use image::{ImageBuffer, Rgba};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, WIN32_FIND_DATAW};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, STGM_READ,
+};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHGetFileInfoW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHEmptyRecycleBinW,
+    SHGetFileInfoW, ShellExecuteW, ShellLink, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL};
 
 use crate::error::AppError;
 use crate::models::{AppEntry, SystemCommandKind};
 use crate::platform::{make_entry_id, PlatformAdapter};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const ICON_SIZE_PX: i32 = 64;
+
+/// Ensures COM is initialized (STA) for Windows Shell APIs on worker threads.
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> Self {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            // S_OK or S_FALSE both require a matching CoUninitialize; RPC_E_CHANGED_MODE does not.
+            Self(hr.is_ok())
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 pub struct WindowsAdapter;
 
@@ -42,6 +73,7 @@ struct StartAppItem {
 
 impl PlatformAdapter for WindowsAdapter {
     fn scan_system_apps(&self, icon_cache_dir: &Path) -> Result<Vec<AppEntry>, AppError> {
+        let _com = ComGuard::init();
         let _ = std::fs::create_dir_all(icon_cache_dir);
         let now = Utc::now().timestamp_millis();
         let mut results = Vec::new();
@@ -84,6 +116,11 @@ impl PlatformAdapter for WindowsAdapter {
                 if !seen_names.insert(lower) {
                     continue;
                 }
+                let target_path = if ext == "lnk" {
+                    resolve_lnk_target(path)
+                } else {
+                    None
+                };
                 let icon_path = self.extract_icon_to_png(path, icon_cache_dir);
                 let exec_path = path.to_string_lossy().to_string();
                 results.push(AppEntry {
@@ -91,6 +128,7 @@ impl PlatformAdapter for WindowsAdapter {
                     name,
                     keywords: String::new(),
                     exec_path,
+                    target_path,
                     args: None,
                     working_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
                     icon_path,
@@ -101,7 +139,7 @@ impl PlatformAdapter for WindowsAdapter {
         }
 
         // 2. Scan UWP / Microsoft Store apps via Get-StartApps (hidden console)
-        if let Ok(uwp_apps) = scan_uwp_start_apps(now, &mut seen_names) {
+        if let Ok(uwp_apps) = scan_uwp_start_apps(now, icon_cache_dir, &mut seen_names) {
             results.extend(uwp_apps);
         }
 
@@ -112,6 +150,7 @@ impl PlatformAdapter for WindowsAdapter {
         if !dir.exists() {
             return Ok(Vec::new());
         }
+        let _com = ComGuard::init();
         let _ = std::fs::create_dir_all(icon_cache_dir);
         let now = Utc::now().timestamp_millis();
         let allowed_exts = ["exe", "lnk", "bat", "cmd", "ps1"];
@@ -134,6 +173,11 @@ impl PlatformAdapter for WindowsAdapter {
                 Some(n) if !n.trim().is_empty() => n.trim().to_string(),
                 _ => continue,
             };
+            let target_path = if ext == "lnk" {
+                resolve_lnk_target(path)
+            } else {
+                None
+            };
             let exec_path = path.to_string_lossy().to_string();
             let icon_path = self.extract_icon_to_png(path, icon_cache_dir);
             results.push(AppEntry {
@@ -141,6 +185,7 @@ impl PlatformAdapter for WindowsAdapter {
                 name,
                 keywords: ext,
                 exec_path,
+                target_path,
                 args: None,
                 working_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
                 icon_path,
@@ -174,15 +219,7 @@ impl PlatformAdapter for WindowsAdapter {
 
         let lower = trimmed.to_lowercase();
         if lower.ends_with(".lnk") || lower.ends_with(".url") {
-            let mut cmd = Command::new("cmd");
-            cmd.args(["/C", "start", "", trimmed])
-                .creation_flags(CREATE_NO_WINDOW);
-            if let Some(wd) = working_dir.filter(|s| !s.trim().is_empty()) {
-                cmd.current_dir(wd);
-            }
-            cmd.spawn()
-                .map_err(|e| AppError::Platform(format!("Failed to launch shortcut: {e}")))?;
-            return Ok(());
+            return shell_execute_open(trimmed, args, working_dir);
         }
 
         if lower.ends_with(".ps1") {
@@ -226,9 +263,14 @@ impl PlatformAdapter for WindowsAdapter {
         if let Some(wd) = working_dir.filter(|s| !s.trim().is_empty()) {
             cmd.current_dir(wd);
         }
-        cmd.spawn()
-            .map_err(|e| AppError::Platform(format!("Failed to launch '{trimmed}': {e}")))?;
-        Ok(())
+        match cmd.spawn() {
+            Ok(_) => Ok(()),
+            // ERROR_ELEVATION_REQUIRED (740): delegate to Windows ShellExecuteW so UAC prompt is shown
+            Err(e) if e.raw_os_error() == Some(740) => {
+                shell_execute_open(trimmed, args, working_dir)
+            }
+            Err(e) => Err(AppError::Platform(format!("Failed to launch '{trimmed}': {e}"))),
+        }
     }
 
     fn execute_system_command(&self, cmd: SystemCommandKind) -> Result<(), AppError> {
@@ -281,15 +323,19 @@ impl PlatformAdapter for WindowsAdapter {
     }
 
     fn extract_icon_to_png(&self, target_path: &Path, icon_cache_dir: &Path) -> Option<String> {
+        let _com = ComGuard::init();
         let path_str = target_path.to_string_lossy();
-        let mut hasher = Sha256::new();
-        hasher.update(path_str.to_lowercase().as_bytes());
-        let hash = hex::encode(hasher.finalize());
-        let out_path = icon_cache_dir.join(format!("{}.png", &hash[..20]));
+        let out_path = cached_icon_path(&path_str, icon_cache_dir);
         if out_path.exists() {
             return Some(out_path.to_string_lossy().to_string());
         }
 
+        // Prefer IShellItemImageFactory for crisp 64x64 icons (also handles shell:AppsFolder\...)
+        if extract_shell_item_icon_to_png(&path_str, &out_path) {
+            return Some(out_path.to_string_lossy().to_string());
+        }
+
+        // Fallback to SHGetFileInfoW for legacy files or targets without a shell image factory
         let wide: Vec<u16> = OsStr::new(target_path)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -319,6 +365,251 @@ impl PlatformAdapter for WindowsAdapter {
     }
 }
 
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn shell_execute_open(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+) -> Result<(), AppError> {
+    let _com = ComGuard::init();
+    let verb_w = to_wide_null("open");
+    let target_w = to_wide_null(target);
+    let args_w = args.filter(|s| !s.trim().is_empty()).map(to_wide_null);
+    let wd_w = working_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(to_wide_null);
+
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(target_w.as_ptr()),
+            args_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            wd_w.as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    let code = res.0 as isize;
+    if code <= 32 {
+        return Err(AppError::Platform(format!(
+            "Failed to launch '{target}' (ShellExecute code {code})"
+        )));
+    }
+    Ok(())
+}
+
+fn cached_icon_path(key: &str, icon_cache_dir: &Path) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(key.to_lowercase().as_bytes());
+    let hash = hex::encode(hasher.finalize());
+    icon_cache_dir.join(format!("v2_{}.png", &hash[..20]))
+}
+
+fn extract_shell_item_icon_to_png(parsing_name: &str, out_path: &Path) -> bool {
+    let wide: Vec<u16> = OsStr::new(parsing_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let Ok(factory) =
+            SHCreateItemFromParsingName::<PCWSTR, _, IShellItemImageFactory>(PCWSTR(wide.as_ptr()), None)
+        else {
+            return false;
+        };
+
+        let size = SIZE {
+            cx: ICON_SIZE_PX,
+            cy: ICON_SIZE_PX,
+        };
+        let hbitmap = factory
+            .GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .or_else(|_| factory.GetImage(size, SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT));
+
+        let Ok(hbitmap) = hbitmap else {
+            return false;
+        };
+        if hbitmap.is_invalid() {
+            return false;
+        }
+        let saved = save_hbitmap_as_png(hbitmap, out_path, true);
+        let _ = DeleteObject(hbitmap);
+        saved
+    }
+}
+
+fn resolve_lnk_target(lnk_path: &Path) -> Option<String> {
+    let wide: Vec<u16> = OsStr::new(lnk_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+
+        let mut buf = [0u16; 1024];
+        let mut find_data = WIN32_FIND_DATAW::default();
+        if link
+            .GetPath(&mut buf, &mut find_data, SLGP_RAWPATH.0 as u32)
+            .is_err()
+        {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len == 0 {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&buf[..len]);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Expand common environment variables like %SystemRoot% or %ProgramFiles% if present
+        let expanded = expand_env_vars(trimmed);
+        if expanded.is_empty() {
+            None
+        } else {
+            Some(expanded)
+        }
+    }
+}
+
+fn expand_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            out.push_str(after);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+unsafe fn save_hbitmap_as_png(
+    hbm: HBITMAP,
+    out_path: &Path,
+    maybe_premultiplied: bool,
+) -> bool {
+    if hbm.is_invalid() {
+        return false;
+    }
+    let mut bmp = BITMAP::default();
+    let got = GetObjectW(
+        hbm,
+        std::mem::size_of::<BITMAP>() as i32,
+        Some(&mut bmp as *mut BITMAP as *mut _),
+    );
+    if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight == 0 {
+        return false;
+    }
+
+    let width = bmp.bmWidth as u32;
+    let height = bmp.bmHeight.unsigned_abs();
+    let hdc = CreateCompatibleDC(None);
+    if hdc.is_invalid() {
+        return false;
+    }
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let lines = GetDIBits(
+        hdc,
+        hbm,
+        0,
+        height,
+        Some(pixels.as_mut_ptr() as *mut _),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteDC(hdc);
+
+    if lines == 0 {
+        return false;
+    }
+
+    // Convert BGRA -> RGBA and track alpha presence & premultiplication
+    let mut any_alpha = false;
+    let mut has_rgb_above_alpha = false;
+    for chunk in pixels.chunks_exact_mut(4) {
+        chunk.swap(0, 2); // B <-> R
+        let a = chunk[3];
+        if a != 0 {
+            any_alpha = true;
+            if chunk[0] > a || chunk[1] > a || chunk[2] > a {
+                has_rgb_above_alpha = true;
+            }
+        }
+    }
+
+    if !any_alpha {
+        for chunk in pixels.chunks_exact_mut(4) {
+            if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
+                chunk[3] = 255;
+            }
+        }
+    } else if maybe_premultiplied && !has_rgb_above_alpha {
+        for chunk in pixels.chunks_exact_mut(4) {
+            let a = chunk[3] as u32;
+            if a > 0 && a < 255 {
+                chunk[0] = ((chunk[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+                chunk[1] = ((chunk[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+                chunk[2] = ((chunk[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+
+    if let Some(img) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels) {
+        img.save(out_path).is_ok()
+    } else {
+        false
+    }
+}
+
 unsafe fn save_hicon_as_png(
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
     out_path: &Path,
@@ -328,81 +619,9 @@ unsafe fn save_hicon_as_png(
         return false;
     }
 
-    let mut bmp = BITMAP::default();
     let hbm_color = icon_info.hbmColor;
     let hbm_mask = icon_info.hbmMask;
-
-    let result = (|| -> bool {
-        if hbm_color.is_invalid() {
-            return false;
-        }
-        let got = GetObjectW(
-            hbm_color,
-            std::mem::size_of::<BITMAP>() as i32,
-            Some(&mut bmp as *mut BITMAP as *mut _),
-        );
-        if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
-            return false;
-        }
-
-        let width = bmp.bmWidth as u32;
-        let height = bmp.bmHeight as u32;
-        let hdc = CreateCompatibleDC(None);
-        if hdc.is_invalid() {
-            return false;
-        }
-
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32), // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        let lines = GetDIBits(
-            hdc,
-            hbm_color,
-            0,
-            height,
-            Some(pixels.as_mut_ptr() as *mut _),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
-        let _ = DeleteDC(hdc);
-
-        if lines == 0 {
-            return false;
-        }
-
-        // Convert BGRA -> RGBA and ensure alpha is populated if icon had zero alpha channel
-        let mut any_alpha = false;
-        for chunk in pixels.chunks_exact_mut(4) {
-            chunk.swap(0, 2); // B <-> R
-            if chunk[3] != 0 {
-                any_alpha = true;
-            }
-        }
-        if !any_alpha {
-            for chunk in pixels.chunks_exact_mut(4) {
-                if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
-                    chunk[3] = 255;
-                }
-            }
-        }
-
-        if let Some(img) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels) {
-            img.save(out_path).is_ok()
-        } else {
-            false
-        }
-    })();
+    let result = save_hbitmap_as_png(hbm_color, out_path, false);
 
     if !hbm_color.is_invalid() {
         let _ = DeleteObject(hbm_color);
@@ -413,7 +632,11 @@ unsafe fn save_hicon_as_png(
     result
 }
 
-fn scan_uwp_start_apps(now: i64, seen_names: &mut HashSet<String>) -> Result<Vec<AppEntry>, AppError> {
+fn scan_uwp_start_apps(
+    now: i64,
+    icon_cache_dir: &Path,
+    seen_names: &mut HashSet<String>,
+) -> Result<Vec<AppEntry>, AppError> {
     let output = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -462,14 +685,21 @@ fn scan_uwp_start_apps(now: i64, seen_names: &mut HashSet<String>) -> Result<Vec
             continue;
         }
         let exec_path = format!("shell:AppsFolder\\{app_id}");
+        let icon_out = cached_icon_path(&exec_path, icon_cache_dir);
+        let icon_path = if icon_out.exists() || extract_shell_item_icon_to_png(&exec_path, &icon_out) {
+            Some(icon_out.to_string_lossy().to_string())
+        } else {
+            None
+        };
         apps.push(AppEntry {
             id: make_entry_id("uwp", &app_id),
             name,
             keywords: app_id,
             exec_path,
+            target_path: None,
             args: None,
             working_dir: None,
-            icon_path: None,
+            icon_path,
             source: "uwp".to_string(),
             updated_at: now,
         });
@@ -496,4 +726,67 @@ fn split_args(input: &str) -> Vec<String> {
         parts.push(current);
     }
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_windows_env_vars() {
+        std::env::set_var("XSTARTER_TEST_VAR", r"E:\app\xstarter");
+        assert_eq!(
+            expand_env_vars(r"%XSTARTER_TEST_VAR%\xstarter.exe"),
+            r"E:\app\xstarter\xstarter.exe"
+        );
+        assert_eq!(expand_env_vars(r"C:\plain\path.exe"), r"C:\plain\path.exe");
+    }
+
+    #[test]
+    fn extracts_icon_for_system_executable() {
+        let adapter = WindowsAdapter;
+        let cache = std::env::temp_dir().join(format!("xstarter_icon_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&cache);
+        let notepad = PathBuf::from(r"C:\Windows\System32\notepad.exe");
+        if notepad.exists() {
+            let icon = adapter.extract_icon_to_png(&notepad, &cache);
+            assert!(icon.is_some(), "expected icon extracted for notepad.exe");
+            let icon_path = PathBuf::from(icon.unwrap());
+            assert!(icon_path.exists());
+            assert!(std::fs::metadata(&icon_path).unwrap().len() > 100);
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn scans_start_menu_and_uwp_with_icons() {
+        let adapter = WindowsAdapter;
+        let cache = std::env::temp_dir().join(format!("xstarter_scan_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&cache);
+        let entries = adapter.scan_system_apps(&cache).expect("scan_system_apps");
+        let start_total = entries.iter().filter(|e| e.source == "start_menu").count();
+        let start_with_icon = entries
+            .iter()
+            .filter(|e| e.source == "start_menu" && e.icon_path.is_some())
+            .count();
+        let start_with_target = entries
+            .iter()
+            .filter(|e| e.source == "start_menu" && e.target_path.is_some())
+            .count();
+        let uwp_total = entries.iter().filter(|e| e.source == "uwp").count();
+        let uwp_with_icon = entries
+            .iter()
+            .filter(|e| e.source == "uwp" && e.icon_path.is_some())
+            .count();
+        eprintln!(
+            "start_menu: {start_with_icon}/{start_total} icons, {start_with_target}/{start_total} targets; uwp: {uwp_with_icon}/{uwp_total} icons"
+        );
+        if start_total > 0 {
+            assert!(start_with_icon > 0);
+        }
+        if uwp_total > 0 {
+            assert!(uwp_with_icon > 0, "expected UWP apps to have extracted icons");
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 }

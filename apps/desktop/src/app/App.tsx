@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, CornerDownLeft, Search, Settings as SettingsIcon, X } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowUpCircle,
+  CornerDownLeft,
+  Search,
+  Settings as SettingsIcon,
+  X,
+} from 'lucide-react';
 import { isPluginSupportedOnPlatform } from '@xstarter/plugin-sdk';
 import {
   DEFAULT_SETTINGS,
@@ -30,6 +37,7 @@ import { PluginSandboxFrame } from '../core/sandbox/PluginSandboxFrame';
 import { BUILTIN_PLUGINS } from '../plugins';
 import { ActionIcon } from '../components/ActionIcon';
 import { ConfirmDialog, type ConfirmDialogRequest } from '../components/ConfirmDialog';
+import { wireHintTooltips } from '../core/tooltip';
 import { SettingsView, type SettingsTab } from '../views/SettingsView';
 
 type ActiveViewState =
@@ -61,7 +69,14 @@ export function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const tooltipBaseId = `xs-tip-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const startupUpdateCheckedRef = useRef(false);
+  const updateCheckSeqRef = useRef(0);
+  const updateAbortRef = useRef<AbortController | null>(null);
+  const updateOutcomeRef = useRef<UpdateCheckOutcome | null>(updateOutcome);
+  updateOutcomeRef.current = updateOutcome;
+  const checkingUpdateRef = useRef(checkingUpdate);
+  checkingUpdateRef.current = checkingUpdate;
   const activeViewRef = useRef<ActiveViewState>(activeView);
   activeViewRef.current = activeView;
 
@@ -129,47 +144,59 @@ export function App() {
     void loadBootstrap();
   }, [loadBootstrap]);
 
-  const handleCheckUpdates = useCallback(
-    async (overrideFeedUrl?: string): Promise<UpdateCheckOutcome> => {
-      const currentVersion = appInfo?.version ?? '0.1.0';
-      const targetFeed = overrideFeedUrl ?? settings.updateFeedUrl;
-      setCheckingUpdate(true);
-      try {
-        const res = await checkForUpdates(
-          currentVersion,
-          targetFeed,
-          appInfo ? { os: appInfo.os, arch: appInfo.arch } : undefined,
-        );
+  const handleCheckUpdates = useCallback(async (): Promise<UpdateCheckOutcome> => {
+    const currentVersion = appInfo?.version ?? '0.1.0';
+    updateAbortRef.current?.abort();
+    const controller = new AbortController();
+    updateAbortRef.current = controller;
+    const seq = ++updateCheckSeqRef.current;
+    setCheckingUpdate(true);
+    try {
+      const res = await checkForUpdates(
+        currentVersion,
+        appInfo ? { os: appInfo.os, arch: appInfo.arch } : undefined,
+        controller.signal,
+      );
+      if (seq === updateCheckSeqRef.current) {
         setUpdateOutcome(res);
-        return res;
-      } finally {
+      }
+      return res;
+    } finally {
+      if (seq === updateCheckSeqRef.current) {
         setCheckingUpdate(false);
       }
-    },
-    [appInfo, settings.updateFeedUrl],
-  );
+    }
+  }, [appInfo]);
 
-  // Silent startup check once app info is ready; only surfaces a badge when a newer version exists
+  const handleCheckUpdatesRef = useRef(handleCheckUpdates);
+  handleCheckUpdatesRef.current = handleCheckUpdates;
+
+  // Silent startup check once app info is ready; records available/up-to-date silently and ignores errors
   useEffect(() => {
     if (!appInfo || startupUpdateCheckedRef.current) return;
     let cancelled = false;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       if (cancelled || startupUpdateCheckedRef.current) return;
       startupUpdateCheckedRef.current = true;
-      void checkForUpdates(appInfo.version, settings.updateFeedUrl, {
-        os: appInfo.os,
-        arch: appInfo.arch,
-      }).then((res) => {
-        if (!cancelled && res.status === 'available') {
+      const seqAtStart = updateCheckSeqRef.current;
+      void checkForUpdates(
+        appInfo.version,
+        { os: appInfo.os, arch: appInfo.arch },
+        controller.signal,
+      ).then((res) => {
+        if (cancelled || seqAtStart !== updateCheckSeqRef.current) return;
+        if (res.status === 'available' || res.status === 'up-to-date') {
           setUpdateOutcome((prev) => prev ?? res);
         }
       });
     }, 2500);
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
-  }, [appInfo, settings.updateFeedUrl]);
+  }, [appInfo]);
 
   // Listen to backend Tauri events (global shortcut show, tray settings, apps refreshed)
   useEffect(() => {
@@ -188,6 +215,9 @@ export function App() {
       ipc.listenEvent('xstarter://open-about', () => {
         setActiveView({ kind: 'settings', tab: 'about' });
         setQuery('');
+        if (!updateOutcomeRef.current && !checkingUpdateRef.current) {
+          void handleCheckUpdatesRef.current();
+        }
       }),
       ipc.listenEvent<boolean>('xstarter://open-clipboard', (allowToggleHide) => {
         const current = activeViewRef.current;
@@ -395,6 +425,13 @@ export function App() {
     row?.scrollIntoView({ block: 'nearest' });
   }, [selectedIndex]);
 
+  // Wire ARIA semantics for dynamically rendered hover path tooltips
+  useEffect(() => {
+    if (activeView.kind === 'launcher' && results.length > 0) {
+      wireHintTooltips(listContainerRef.current);
+    }
+  }, [activeView.kind, results]);
+
   // Dynamically resize Tauri window to match launcher content or plugin panel
   useEffect(() => {
     if (activeView.kind === 'settings' || activeView.kind === 'plugin') {
@@ -464,6 +501,8 @@ export function App() {
       if (e.key === 'Escape') {
         const openPopover = document.querySelector<HTMLElement>('[popover]:popover-open');
         if (openPopover) {
+          e.preventDefault();
+          (openPopover as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
           return;
         }
         e.preventDefault();
@@ -622,24 +661,35 @@ export function App() {
               <X size={14} />
             </button>
           )}
+          {activeView.kind !== 'settings' && availableUpdateVersion && (
+            <button
+              type="button"
+              className="btn-icon btn-update-available"
+              title={
+                settings.language === 'zh-CN'
+                  ? `发现新版本 v${availableUpdateVersion}（点击查看）`
+                  : `v${availableUpdateVersion} available (click to view)`
+              }
+              aria-label={
+                settings.language === 'zh-CN'
+                  ? `发现新版本 v${availableUpdateVersion}`
+                  : `Update v${availableUpdateVersion} available`
+              }
+              onClick={() => openSettings('about')}
+            >
+              <ArrowUpCircle size={16} aria-hidden="true" />
+              <span className="update-dot" aria-hidden="true" />
+            </button>
+          )}
           {activeView.kind !== 'settings' && (
             <button
               type="button"
-              className={`btn-icon ${availableUpdateVersion ? 'btn-has-dot' : ''}`}
-              title={
-                availableUpdateVersion
-                  ? `${t(settings.language, 'settingsTitle')} (${settings.language === 'zh-CN' ? `发现新版本 v${availableUpdateVersion}` : `v${availableUpdateVersion} available`})`
-                  : `${t(settings.language, 'settingsTitle')} (${isMacOs(currentOs) ? '⌘,' : 'Ctrl+,'})`
-              }
-              aria-label={
-                availableUpdateVersion
-                  ? `${t(settings.language, 'settingsTitle')} - ${settings.language === 'zh-CN' ? `发现新版本 v${availableUpdateVersion}` : `v${availableUpdateVersion} available`}`
-                  : t(settings.language, 'settingsTitle')
-              }
+              className="btn-icon"
+              title={`${t(settings.language, 'settingsTitle')} (${isMacOs(currentOs) ? '⌘,' : 'Ctrl+,'})`}
+              aria-label={t(settings.language, 'settingsTitle')}
               onClick={() => openSettings('plugins')}
             >
               <SettingsIcon size={16} aria-hidden="true" />
-              {availableUpdateVersion && <span className="update-dot" aria-hidden="true" />}
             </button>
           )}
         </div>
@@ -649,39 +699,58 @@ export function App() {
       {activeView.kind === 'launcher' && (
         <>
           {results.length > 0 && (
-            <div ref={listContainerRef} className="results-list scroller" role="listbox">
-              {results.map((item, idx) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === selectedIndex}
-                  data-idx={idx}
-                  className={`result-row ${idx === selectedIndex ? 'selected' : ''}`}
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  onClick={() => void executeItem(item)}
-                >
-                  <ActionIcon
-                    iconType={item.iconType}
-                    iconPath={item.iconPath}
-                    iconUrl={item.iconUrl}
-                    pluginId={item.pluginId}
-                  />
-                  <div className="result-text">
-                    <span className="result-title">{item.title}</span>
-                    {item.subtitle && <span className="result-subtitle">{item.subtitle}</span>}
+            <>
+              <div ref={listContainerRef} className="results-list scroller" role="listbox">
+                {results.map((item, idx) => {
+                  const tooltipId = item.tooltip ? `${tooltipBaseId}-${idx}` : undefined;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === selectedIndex}
+                      data-idx={idx}
+                      className={`result-row ${idx === selectedIndex ? 'selected' : ''}`}
+                      {...(tooltipId ? ({ interestfor: tooltipId } as Record<string, unknown>) : {})}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setSelectedIndex(idx)}
+                      onClick={() => void executeItem(item)}
+                    >
+                      <ActionIcon
+                        iconType={item.iconType}
+                        iconPath={item.iconPath}
+                        iconUrl={item.iconUrl}
+                        pluginId={item.pluginId}
+                      />
+                      <div className="result-text">
+                        <span className="result-title">{item.title}</span>
+                        {item.subtitle && <span className="result-subtitle">{item.subtitle}</span>}
+                      </div>
+                      <div className="result-right">
+                        {item.badge && <span className="result-badge">{item.badge}</span>}
+                        {idx === selectedIndex && (
+                          <span className="enter-hint" aria-hidden="true">
+                            <CornerDownLeft size={11} />
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              {results.map((item, idx) =>
+                item.tooltip ? (
+                  <div
+                    key={`tip:${item.id}`}
+                    id={`${tooltipBaseId}-${idx}`}
+                    {...({ popover: 'hint' } as Record<string, unknown>)}
+                    className="result-path-tooltip"
+                  >
+                    <span className="result-path-tooltip-text">{item.tooltip}</span>
                   </div>
-                  <div className="result-right">
-                    {item.badge && <span className="result-badge">{item.badge}</span>}
-                    {idx === selectedIndex && (
-                      <span className="enter-hint" aria-hidden="true">
-                        <CornerDownLeft size={11} />
-                      </span>
-                    )}
-                  </div>
-                </button>
-              ))}
-            </div>
+                ) : null,
+              )}
+            </>
           )}
 
           {results.length === 0 && query.trim().length > 0 && (

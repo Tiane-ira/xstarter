@@ -67,14 +67,16 @@ export const applicationPlugin: BuiltinPluginDefinition = {
                 ? '应用'
                 : 'App';
 
+      const launchPath = app.targetPath?.trim() || app.execPath;
       const compactSubtitle =
-        app.source === 'manual' || app.source === 'custom_dir' ? app.execPath : undefined;
+        app.source === 'manual' || app.source === 'custom_dir' ? launchPath : undefined;
 
       items.push({
         id: `app:${app.id}`,
         pluginId: 'builtin.application',
         title: app.name,
         subtitle: compactSubtitle,
+        tooltip: launchPath,
         badge: sourceLabel,
         iconType: 'app',
         iconPath: app.iconPath,

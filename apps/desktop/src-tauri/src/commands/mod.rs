@@ -29,6 +29,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
         plugins_dir: state.data_dir.join("plugins").to_string_lossy().to_string(),
         session_type: crate::platform::detect_session_type(),
         global_shortcuts_supported: crate::platform::is_global_shortcut_supported(),
+        runtime_prefix: crate::platform::detect_runtime_prefix(),
     }
 }
 
@@ -51,6 +52,8 @@ pub fn update_settings(
     let autolaunch = app.autolaunch();
     if settings.autostart {
         let _ = autolaunch.enable();
+        #[cfg(target_os = "linux")]
+        crate::platform::linux::patch_autostart_entry_for_runtime();
     } else {
         let _ = autolaunch.disable();
     }
@@ -311,6 +314,10 @@ pub fn plugin_bridge_call(
                     permission: "shell.open (http/https only)".to_string(),
                 });
             }
+            #[cfg(target_os = "linux")]
+            if crate::platform::linux::open_with_host_env(url)? {
+                return Ok(json!({ "ok": true }));
+            }
             app.opener()
                 .open_url(url, None::<&str>)
                 .map_err(|e| AppError::Platform(e.to_string()))?;
@@ -362,15 +369,18 @@ pub async fn refresh_apps(app: AppHandle, state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
-pub fn launch_app(
+pub async fn launch_app(
     state: State<'_, AppState>,
     exec_path: String,
     args: Option<String>,
     working_dir: Option<String>,
 ) -> Result<(), AppError> {
-    state
-        .apps
-        .launch(&exec_path, args.as_deref(), working_dir.as_deref())
+    let apps = std::sync::Arc::clone(&state.apps);
+    tauri::async_runtime::spawn_blocking(move || {
+        apps.launch(&exec_path, args.as_deref(), working_dir.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?
 }
 
 #[tauri::command]
@@ -395,13 +405,22 @@ pub fn delete_manual_app(
     Ok(())
 }
 
+fn is_path_within_dir(canonical_target: &Path, dir: &Path) -> bool {
+    if let Ok(canonical_dir) = dir.canonicalize() {
+        canonical_target.starts_with(&canonical_dir)
+    } else {
+        canonical_target.starts_with(dir)
+    }
+}
+
 #[tauri::command]
 pub fn read_image_data_url(state: State<'_, AppState>, file_path: String) -> Result<String, AppError> {
     let target = Path::new(&file_path)
         .canonicalize()
         .map_err(|_| AppError::NotFound("Image not found".to_string()))?;
     // Restrict image reads strictly to our own app data & cache directories
-    let allowed = target.starts_with(&state.data_dir) || target.starts_with(&state.cache_dir);
+    let allowed = is_path_within_dir(&target, &state.data_dir)
+        || is_path_within_dir(&target, &state.cache_dir);
     if !allowed {
         return Err(AppError::NotFound("Image path outside app storage".to_string()));
     }
@@ -470,8 +489,40 @@ pub fn execute_system_command(
 
 #[tauri::command]
 pub fn open_external_url(app: AppHandle, url: String) -> Result<(), AppError> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err(AppError::Platform(
+            "Only http:// and https:// URLs are allowed".to_string(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if crate::platform::linux::open_with_host_env(trimmed)? {
+        return Ok(());
+    }
     app.opener()
-        .open_url(url, None::<&str>)
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| AppError::Platform(e.to_string()))
+}
+
+#[tauri::command]
+pub fn open_app_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<(), AppError> {
+    let dir = match kind.as_str() {
+        "data" => state.data_dir.clone(),
+        "plugins" => state.data_dir.join("plugins"),
+        _ => return Err(AppError::NotFound(format!("Unknown app directory: {kind}"))),
+    };
+    std::fs::create_dir_all(&dir)?;
+    let dir_str = dir.to_string_lossy();
+    #[cfg(target_os = "linux")]
+    if crate::platform::linux::open_with_host_env(dir_str.as_ref())? {
+        return Ok(());
+    }
+    app.opener()
+        .open_path(dir_str.as_ref(), None::<&str>)
         .map_err(|e| AppError::Platform(e.to_string()))
 }
 
@@ -487,4 +538,29 @@ pub fn record_usage(
 #[tauri::command]
 pub fn get_usage_stats(state: State<'_, AppState>) -> Result<Vec<UsageStat>, AppError> {
     state.db.list_usage_stats()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_within_dir_handles_canonicalized_target_against_raw_base() {
+        let base = std::env::temp_dir().join(format!("xstarter_path_test_{}", std::process::id()));
+        let icons = base.join("icons");
+        let _ = std::fs::create_dir_all(&icons);
+        let file = icons.join("sample.png");
+        std::fs::write(&file, b"png").expect("write test file");
+
+        let canonical_target = file.canonicalize().expect("canonicalize file");
+        assert!(is_path_within_dir(&canonical_target, &base));
+
+        let outside = std::env::temp_dir().join(format!("xstarter_outside_{}.png", std::process::id()));
+        std::fs::write(&outside, b"png").expect("write outside file");
+        let canonical_outside = outside.canonicalize().expect("canonicalize outside");
+        assert!(!is_path_within_dir(&canonical_outside, &base));
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

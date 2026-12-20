@@ -68,8 +68,19 @@ const sampleApps: AppEntry[] = [
     id: 'a1',
     name: '微信',
     keywords: 'wechat',
-    execPath: 'C:\\WeChat\\WeChat.exe',
+    execPath: 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\WeChat.lnk',
+    targetPath: 'C:\\WeChat\\WeChat.exe',
+    iconPath: 'C:\\Users\\demo\\AppData\\Local\\com.xstarter.app\\icons\\v2_wechat.png',
     source: 'start_menu',
+    updatedAt: 0,
+  },
+  {
+    id: 'a2',
+    name: 'xstarter',
+    keywords: 'launcher',
+    execPath: 'E:\\app\\xstarter\\xstarter.exe',
+    iconPath: 'C:\\Users\\demo\\AppData\\Local\\com.xstarter.app\\icons\\v2_xstarter.png',
+    source: 'custom_dir',
     updatedAt: 0,
   },
 ];
@@ -154,5 +165,27 @@ describe('routeSearchQuery', () => {
       plugins: makePlugins(),
     });
     expect(macRes.find((r) => r.id === 'sys:empty_trash')?.title).toBe('清倒废纸篓');
+  });
+
+  it('exposes iconPath and hover launch path tooltip for application items', () => {
+    const lnkRes = routeSearchQuery({
+      ...baseArgs(),
+      query: 'wx',
+      plugins: makePlugins(),
+    });
+    expect(lnkRes[0]?.iconPath).toBe(
+      'C:\\Users\\demo\\AppData\\Local\\com.xstarter.app\\icons\\v2_wechat.png',
+    );
+    expect(lnkRes[0]?.tooltip).toBe('C:\\WeChat\\WeChat.exe');
+
+    const exeRes = routeSearchQuery({
+      ...baseArgs(),
+      query: 'xstarter',
+      plugins: makePlugins(),
+    });
+    expect(exeRes[0]?.iconPath).toBe(
+      'C:\\Users\\demo\\AppData\\Local\\com.xstarter.app\\icons\\v2_xstarter.png',
+    );
+    expect(exeRes[0]?.tooltip).toBe('E:\\app\\xstarter\\xstarter.exe');
   });
 });

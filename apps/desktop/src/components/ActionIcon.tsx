@@ -19,7 +19,7 @@ interface ActionIconProps {
   pluginId?: string;
 }
 
-const iconDataUrlCache = new Map<string, string | null>();
+const iconDataUrlCache = new Map<string, string>();
 
 export function ActionIcon({ iconType, iconPath, iconUrl, pluginId }: ActionIconProps) {
   const [dataUrl, setDataUrl] = useState<string | null>(() =>
@@ -33,19 +33,21 @@ export function ActionIcon({ iconType, iconPath, iconUrl, pluginId }: ActionIcon
       setDataUrl(null);
       return;
     }
-    if (iconDataUrlCache.has(iconPath)) {
-      setDataUrl(iconDataUrlCache.get(iconPath) ?? null);
+    const cached = iconDataUrlCache.get(iconPath);
+    if (cached) {
+      setDataUrl(cached);
       return;
     }
     let cancelled = false;
     void ipc
       .readImageDataUrl(iconPath)
       .then((url) => {
-        iconDataUrlCache.set(iconPath, url);
-        if (!cancelled) setDataUrl(url);
+        if (url) {
+          iconDataUrlCache.set(iconPath, url);
+        }
+        if (!cancelled) setDataUrl(url || null);
       })
       .catch(() => {
-        iconDataUrlCache.set(iconPath, null);
         if (!cancelled) setDataUrl(null);
       });
     return () => {

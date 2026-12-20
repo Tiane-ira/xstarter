@@ -65,6 +65,7 @@ impl AppScannerService {
             name,
             keywords: input.keywords.unwrap_or_default().trim().to_string(),
             exec_path,
+            target_path: None,
             args: input.args.filter(|s| !s.trim().is_empty()),
             working_dir: input.working_dir.filter(|s| !s.trim().is_empty()),
             icon_path,

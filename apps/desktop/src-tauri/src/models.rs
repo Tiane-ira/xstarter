@@ -1,9 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const DEFAULT_UPDATE_FEED_URL: &str =
-    "https://api.github.com/repos/Tiane-ira/xstarter/releases/latest";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -14,7 +11,6 @@ pub struct AppSettings {
     pub theme_preset: String, // "indigo" | "ocean" | "emerald" | "amber" | "rose" | "graphite"
     pub language: String,     // "zh-CN" | "en-US"
     pub registry_urls: Vec<String>,
-    pub update_feed_url: String,
 }
 
 impl Default for AppSettings {
@@ -27,7 +23,6 @@ impl Default for AppSettings {
             theme_preset: "indigo".to_string(),
             language: "zh-CN".to_string(),
             registry_urls: vec![],
-            update_feed_url: DEFAULT_UPDATE_FEED_URL.to_string(),
         }
     }
 }
@@ -46,6 +41,8 @@ pub struct AppInfo {
     pub session_type: Option<String>,
     /// False on pure Linux Wayland sessions where global shortcuts require compositor binding
     pub global_shortcuts_supported: bool,
+    /// On Linux: detected user-space runtime prefix (e.g. ~/runtime via apt-local), if any
+    pub runtime_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +148,8 @@ pub struct AppEntry {
     pub name: String,
     pub keywords: String,
     pub exec_path: String,
+    #[serde(default)]
+    pub target_path: Option<String>,
     pub args: Option<String>,
     pub working_dir: Option<String>,
     pub icon_path: Option<String>,

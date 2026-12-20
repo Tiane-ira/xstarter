@@ -522,6 +522,7 @@ pub fn run() {
             commands::write_clipboard_text,
             commands::execute_system_command,
             commands::open_external_url,
+            commands::open_app_dir,
             commands::record_usage,
             commands::get_usage_stats,
         ])

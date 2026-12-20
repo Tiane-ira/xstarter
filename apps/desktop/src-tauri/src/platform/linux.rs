@@ -10,6 +10,13 @@ use walkdir::WalkDir;
 
 use crate::error::AppError;
 use crate::models::{AppEntry, SystemCommandKind};
+use crate::platform::linux_runtime::{
+    build_launch_env_plan, collect_application_dirs_with, collect_icon_roots_with,
+    collect_prefix_bin_dirs, collect_prefix_lib_dirs, collect_runtime_prefixes_with,
+    detect_self_runtime_prefix_with, find_owning_prefix, patch_autostart_desktop_content,
+    remap_absolute_path_in_prefix, remap_desktop_exec_for_prefix, DesktopOrigin,
+    HOST_FALLBACK_BIN_DIRS,
+};
 use crate::platform::{make_entry_id, split_shell_args, PlatformAdapter};
 
 const TERMINAL_EXEC_PREFIX: &str = "xstarter-terminal:";
@@ -33,20 +40,36 @@ impl PlatformAdapter for LinuxAdapter {
     fn scan_system_apps(&self, icon_cache_dir: &Path) -> Result<Vec<AppEntry>, AppError> {
         let _ = std::fs::create_dir_all(icon_cache_dir);
         let now = Utc::now().timestamp_millis();
-        let app_dirs = collect_xdg_application_dirs();
-        let icon_roots = collect_xdg_icon_roots();
+        let runtime_prefixes = collect_runtime_prefixes();
+        let app_dirs = collect_application_dirs(&runtime_prefixes);
+        let icon_roots = collect_icon_roots(&runtime_prefixes);
         let active_theme = detect_icon_theme();
+        let has_flatpak_spawn = resolve_executable("flatpak-spawn", &[]).is_some();
 
         let mut results = Vec::new();
         let mut seen_desktop_ids: HashSet<String> = HashSet::new();
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut icon_lookup_cache: HashMap<String, Option<String>> = HashMap::new();
 
-        for base_dir in app_dirs {
+        for scan_dir in app_dirs {
+            let base_dir = &scan_dir.dir;
             if !base_dir.exists() {
                 continue;
             }
-            for entry in WalkDir::new(&base_dir).max_depth(3).into_iter().flatten() {
+            let preferred_icon_prefix = match &scan_dir.origin {
+                DesktopOrigin::RuntimePrefix(p) | DesktopOrigin::MountedHost(p) => Some(p.as_path()),
+                DesktopOrigin::Host => None,
+            };
+            let origin_cache_tag = preferred_icon_prefix
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            for entry in WalkDir::new(base_dir)
+                .follow_links(true)
+                .max_depth(3)
+                .into_iter()
+                .flatten()
+            {
                 let path = entry.path();
                 if !path.is_file() || path.extension().and_then(OsStr::to_str) != Some("desktop") {
                     continue;
@@ -54,12 +77,12 @@ impl PlatformAdapter for LinuxAdapter {
 
                 // Per XDG Desktop Entry spec: desktop-file ID is relative path with '/' -> '-'
                 let desktop_id = path
-                    .strip_prefix(&base_dir)
+                    .strip_prefix(base_dir)
                     .ok()
                     .map(|rel| rel.to_string_lossy().replace('/', "-"))
                     .unwrap_or_else(|| path.to_string_lossy().to_string());
 
-                // Higher-priority XDG dirs override lower-priority entries with the same desktop ID
+                // Higher-priority XDG/runtime dirs override lower-priority entries with the same desktop ID
                 if !seen_desktop_ids.insert(desktop_id.to_lowercase()) {
                     continue;
                 }
@@ -72,7 +95,7 @@ impl PlatformAdapter for LinuxAdapter {
                 };
 
                 if let Some(ref try_exec) = parsed.try_exec {
-                    if !executable_exists(try_exec) {
+                    if !try_exec_exists(try_exec, &scan_dir.origin) {
                         continue;
                     }
                 }
@@ -98,23 +121,51 @@ impl PlatformAdapter for LinuxAdapter {
                 kw_parts.extend(parsed.keywords);
 
                 let icon_path = parsed.icon.as_deref().and_then(|icon_name| {
-                    if let Some(cached) = icon_lookup_cache.get(icon_name) {
+                    let cache_key = if Path::new(icon_name).is_absolute() {
+                        format!("{origin_cache_tag}|{icon_name}")
+                    } else {
+                        icon_name.to_string()
+                    };
+                    if let Some(cached) = icon_lookup_cache.get(&cache_key) {
                         return cached.clone();
                     }
                     let resolved = resolve_and_cache_icon(
                         icon_name,
                         &icon_roots,
                         active_theme.as_deref(),
+                        preferred_icon_prefix,
                         icon_cache_dir,
                     );
-                    icon_lookup_cache.insert(icon_name.to_string(), resolved.clone());
+                    icon_lookup_cache.insert(cache_key, resolved.clone());
                     resolved
                 });
 
+                let (resolved_exec, resolved_wd) = match &scan_dir.origin {
+                    DesktopOrigin::RuntimePrefix(prefix) => {
+                        let exec = remap_desktop_exec_for_prefix(&parsed.exec, prefix, |p| p.is_file());
+                        let wd = parsed.path.map(|wd| {
+                            remap_absolute_path_in_prefix(&wd, prefix, false, |p| p.is_dir())
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or(wd)
+                        });
+                        (exec, wd)
+                    }
+                    DesktopOrigin::MountedHost(_) => {
+                        // Inside a sandbox where host apps come from /run/host, delegate via flatpak-spawn when needed
+                        let exec = if has_flatpak_spawn && !exec_binary_available_locally(&parsed.exec) {
+                            format!("flatpak-spawn --host {}", parsed.exec)
+                        } else {
+                            parsed.exec
+                        };
+                        (exec, parsed.path)
+                    }
+                    DesktopOrigin::Host => (parsed.exec, parsed.path),
+                };
+
                 let exec_path = if parsed.terminal {
-                    format!("{TERMINAL_EXEC_PREFIX}{}", parsed.exec)
+                    format!("{TERMINAL_EXEC_PREFIX}{resolved_exec}")
                 } else {
-                    parsed.exec
+                    resolved_exec
                 };
 
                 results.push(AppEntry {
@@ -122,8 +173,9 @@ impl PlatformAdapter for LinuxAdapter {
                     name: display_name,
                     keywords: kw_parts.join(" "),
                     exec_path,
+                    target_path: Some(path.to_string_lossy().to_string()),
                     args: None,
-                    working_dir: parsed.path,
+                    working_dir: resolved_wd,
                     icon_path,
                     source: "start_menu".to_string(),
                     updated_at: now,
@@ -140,11 +192,17 @@ impl PlatformAdapter for LinuxAdapter {
         }
         let _ = std::fs::create_dir_all(icon_cache_dir);
         let now = Utc::now().timestamp_millis();
-        let icon_roots = collect_xdg_icon_roots();
+        let runtime_prefixes = collect_runtime_prefixes();
+        let icon_roots = collect_icon_roots(&runtime_prefixes);
         let active_theme = detect_icon_theme();
         let mut results = Vec::new();
 
-        for entry in WalkDir::new(dir).max_depth(3).into_iter().flatten() {
+        for entry in WalkDir::new(dir)
+            .follow_links(true)
+            .max_depth(3)
+            .into_iter()
+            .flatten()
+        {
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -155,6 +213,7 @@ impl PlatformAdapter for LinuxAdapter {
             if ext_lower == "desktop" {
                 if let Ok(content) = std::fs::read_to_string(path) {
                     if let Some(parsed) = parse_desktop_entry(&content) {
+                        let owning_prefix = find_owning_prefix(path, &runtime_prefixes);
                         let display_name = parsed
                             .localized_name
                             .clone()
@@ -164,23 +223,40 @@ impl PlatformAdapter for LinuxAdapter {
                                 ic,
                                 &icon_roots,
                                 active_theme.as_deref(),
+                                owning_prefix.map(PathBuf::as_path),
                                 icon_cache_dir,
                             )
                         });
-                        let exec_path = if parsed.terminal {
-                            format!("{TERMINAL_EXEC_PREFIX}{}", parsed.exec)
-                        } else {
-                            parsed.exec
+                        let resolved_exec = match owning_prefix {
+                            Some(prefix) => {
+                                remap_desktop_exec_for_prefix(&parsed.exec, prefix, |p| p.is_file())
+                            }
+                            None => parsed.exec,
                         };
+                        let exec_path = if parsed.terminal {
+                            format!("{TERMINAL_EXEC_PREFIX}{resolved_exec}")
+                        } else {
+                            resolved_exec
+                        };
+                        let working_dir = parsed
+                            .path
+                            .map(|wd| match owning_prefix {
+                                Some(prefix) => {
+                                    remap_absolute_path_in_prefix(&wd, prefix, false, |p| p.is_dir())
+                                        .map(|p| p.to_string_lossy().to_string())
+                                        .unwrap_or(wd)
+                                }
+                                None => wd,
+                            })
+                            .or_else(|| path.parent().map(|p| p.to_string_lossy().to_string()));
                         results.push(AppEntry {
                             id: make_entry_id("custom", &path.to_string_lossy()),
                             name: display_name,
                             keywords: parsed.keywords.join(" "),
                             exec_path,
+                            target_path: Some(path.to_string_lossy().to_string()),
                             args: None,
-                            working_dir: parsed
-                                .path
-                                .or_else(|| path.parent().map(|p| p.to_string_lossy().to_string())),
+                            working_dir,
                             icon_path,
                             source: "custom_dir".to_string(),
                             updated_at: now,
@@ -191,9 +267,7 @@ impl PlatformAdapter for LinuxAdapter {
             }
 
             let is_known_ext = matches!(ext_lower.as_str(), "sh" | "bash" | "zsh" | "appimage");
-            let is_executable = std::fs::metadata(path)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false);
+            let is_executable = is_executable_file(path);
             if !is_known_ext && !is_executable {
                 continue;
             }
@@ -212,6 +286,7 @@ impl PlatformAdapter for LinuxAdapter {
                 name: name.to_string(),
                 keywords: ext.to_string(),
                 exec_path,
+                target_path: None,
                 args: None,
                 working_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
                 icon_path,
@@ -246,11 +321,27 @@ impl PlatformAdapter for LinuxAdapter {
         if trimmed.ends_with(".desktop") && Path::new(trimmed).is_file() {
             if let Ok(content) = std::fs::read_to_string(trimmed) {
                 if let Some(parsed) = parse_desktop_entry(&content) {
-                    let wd = working_dir.or(parsed.path.as_deref());
+                    let runtime_prefixes = collect_runtime_prefixes();
+                    let owning_prefix = find_owning_prefix(Path::new(trimmed), &runtime_prefixes);
+                    let resolved_exec = match owning_prefix {
+                        Some(prefix) => {
+                            remap_desktop_exec_for_prefix(&parsed.exec, prefix, |p| p.is_file())
+                        }
+                        None => parsed.exec,
+                    };
+                    let remapped_path = parsed.path.map(|wd| match owning_prefix {
+                        Some(prefix) => {
+                            remap_absolute_path_in_prefix(&wd, prefix, false, |p| p.is_dir())
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or(wd)
+                        }
+                        None => wd,
+                    });
+                    let wd = working_dir.or(remapped_path.as_deref());
                     if parsed.terminal {
-                        return launch_in_terminal(&parsed.exec, wd);
+                        return launch_in_terminal(&resolved_exec, wd);
                     }
-                    return spawn_parsed_command(&parsed.exec, args, wd);
+                    return spawn_parsed_command(&resolved_exec, args, wd);
                 }
             }
         }
@@ -267,7 +358,13 @@ impl PlatformAdapter for LinuxAdapter {
             } else {
                 "sh"
             };
-            let mut cmd = Command::new(shell);
+            let runtime_prefixes = collect_runtime_prefixes();
+            let target_prefix = find_owning_prefix(Path::new(trimmed), &runtime_prefixes).cloned();
+            let shell_bin = resolve_executable(shell, &[])
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| shell.to_string());
+            let mut cmd = Command::new(&shell_bin);
+            apply_launch_env_for_target(&mut cmd, target_prefix.as_deref());
             cmd.arg(trimmed)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -345,16 +442,136 @@ impl PlatformAdapter for LinuxAdapter {
             let content = std::fs::read_to_string(target_path).ok()?;
             let parsed = parse_desktop_entry(&content)?;
             let icon_name = parsed.icon?;
-            let icon_roots = collect_xdg_icon_roots();
+            let runtime_prefixes = collect_runtime_prefixes();
+            let owning_prefix = find_owning_prefix(target_path, &runtime_prefixes);
+            let icon_roots = collect_icon_roots(&runtime_prefixes);
             let active_theme = detect_icon_theme();
             return resolve_and_cache_icon(
                 &icon_name,
                 &icon_roots,
                 active_theme.as_deref(),
+                owning_prefix.map(PathBuf::as_path),
                 icon_cache_dir,
             );
         }
         None
+    }
+}
+
+pub fn detect_self_runtime_prefix() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    detect_self_runtime_prefix_with(
+        exe.as_deref(),
+        |k| std::env::var(k).ok(),
+        |p| p.is_dir(),
+    )
+}
+
+fn collect_runtime_prefixes() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    collect_runtime_prefixes_with(
+        exe.as_deref(),
+        |k| std::env::var(k).ok(),
+        |p| p.is_dir(),
+    )
+}
+
+fn collect_application_dirs(
+    runtime_prefixes: &[PathBuf],
+) -> Vec<crate::platform::linux_runtime::AppScanDir> {
+    collect_application_dirs_with(runtime_prefixes, |k| std::env::var(k).ok(), |p| p.is_dir())
+}
+
+fn collect_icon_roots(runtime_prefixes: &[PathBuf]) -> Vec<PathBuf> {
+    collect_icon_roots_with(runtime_prefixes, |k| std::env::var(k).ok(), |p| p.is_dir())
+}
+
+fn apply_launch_env_for_target(cmd: &mut Command, target_prefix: Option<&Path>) {
+    let self_prefix = detect_self_runtime_prefix();
+    let plan = build_launch_env_plan(
+        self_prefix.as_deref(),
+        target_prefix,
+        |k| std::env::var(k).ok(),
+        |p| p.is_dir(),
+    );
+    for key in plan.remove {
+        cmd.env_remove(key);
+    }
+    for (k, v) in plan.set {
+        cmd.env(k, v);
+    }
+}
+
+/// Open a URL or local path using host-sanitized `xdg-open` / `gio open` when `xstarter`
+/// runs from a user-space runtime prefix, avoiding runtime `LD_LIBRARY_PATH` leaks into the
+/// host browser or file manager. Returns `Ok(false)` on standard system installs.
+pub fn open_with_host_env(target: &str) -> Result<bool, AppError> {
+    let Some(self_prefix) = detect_self_runtime_prefix() else {
+        return Ok(false);
+    };
+    let runtime_prefixes = collect_runtime_prefixes();
+    let candidates: &[(&str, &[&str])] = &[("xdg-open", &[target]), ("gio", &["open", target])];
+    let mut last_err = String::new();
+    for (bin, args) in candidates {
+        let Some(resolved) = resolve_host_executable(bin, Some(&self_prefix)) else {
+            continue;
+        };
+        let target_prefix = find_owning_prefix(&resolved, &runtime_prefixes).cloned();
+        let mut cmd = Command::new(&resolved);
+        apply_launch_env_for_target(&mut cmd, target_prefix.as_deref());
+        cmd.args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.spawn() {
+            Ok(_) => return Ok(true),
+            Err(e) => last_err = format!("{bin}: {e}"),
+        }
+    }
+    if last_err.is_empty() {
+        Ok(false)
+    } else {
+        Err(AppError::Platform(format!(
+            "Failed to open '{target}' ({last_err})"
+        )))
+    }
+}
+
+/// When `xstarter` runs inside a user-space runtime prefix, ensure the generated
+/// `~/.config/autostart/xstarter.desktop` injects its runtime `LD_LIBRARY_PATH`
+/// so GUI login sessions (which do not source `.bashrc`) can start it reliably.
+pub fn patch_autostart_entry_for_runtime() {
+    let Some(self_prefix) = detect_self_runtime_prefix() else {
+        return;
+    };
+    let config_home = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")));
+    let Some(config_home) = config_home else {
+        return;
+    };
+
+    let autostart_dir = config_home.join("autostart");
+    let lib_dirs = collect_prefix_lib_dirs(&self_prefix, |p| p.is_dir());
+    let appimage = std::env::var("APPIMAGE").ok();
+
+    for name in ["xstarter.desktop", "com.xstarter.app.desktop"] {
+        let desktop_path = autostart_dir.join(name);
+        if !desktop_path.is_file() {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&desktop_path) {
+            if let Some(patched) = patch_autostart_desktop_content(
+                &content,
+                &self_prefix,
+                &lib_dirs,
+                appimage.as_deref(),
+            ) {
+                let _ = std::fs::write(&desktop_path, patched);
+            }
+        }
     }
 }
 
@@ -394,8 +611,15 @@ fn spawn_parsed_command(
         )));
     }
 
-    let program = &tokens[idx];
-    let mut cmd = Command::new(program);
+    let runtime_prefixes = collect_runtime_prefixes();
+    let raw_program = &tokens[idx];
+    let resolved_program = resolve_executable(raw_program, &[])
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| raw_program.clone());
+    let target_prefix = find_owning_prefix(Path::new(&resolved_program), &runtime_prefixes).cloned();
+
+    let mut cmd = Command::new(&resolved_program);
+    apply_launch_env_for_target(&mut cmd, target_prefix.as_deref());
     cmd.args(&tokens[idx + 1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -407,7 +631,7 @@ fn spawn_parsed_command(
         cmd.current_dir(wd);
     }
     cmd.spawn()
-        .map_err(|e| AppError::Platform(format!("Failed to launch '{program}': {e}")))?;
+        .map_err(|e| AppError::Platform(format!("Failed to launch '{raw_program}': {e}")))?;
     Ok(())
 }
 
@@ -425,11 +649,14 @@ fn launch_in_terminal(command: &str, working_dir: Option<&str>) -> Result<(), Ap
         ("xterm", &["-e", "sh", "-c"]),
     ];
 
+    let runtime_prefixes = collect_runtime_prefixes();
     for (term, prefix) in candidates {
-        if !executable_exists(term) {
+        let Some(term_bin) = resolve_executable(term, &[]) else {
             continue;
-        }
-        let mut cmd = Command::new(term);
+        };
+        let target_prefix = find_owning_prefix(&term_bin, &runtime_prefixes).cloned();
+        let mut cmd = Command::new(&term_bin);
+        apply_launch_env_for_target(&mut cmd, target_prefix.as_deref());
         cmd.args(*prefix)
             .arg(command)
             .stdin(Stdio::null())
@@ -449,14 +676,19 @@ fn launch_in_terminal(command: &str, working_dir: Option<&str>) -> Result<(), Ap
 }
 
 fn try_command_chain(candidates: &[(&str, &[&str])], action: &str) -> Result<(), AppError> {
+    let self_prefix = detect_self_runtime_prefix();
+    let runtime_prefixes = collect_runtime_prefixes();
     let mut last_err = String::new();
     for (bin, args) in candidates {
-        if !executable_exists(bin) {
+        let Some(resolved) = resolve_host_executable(bin, self_prefix.as_deref()) else {
             continue;
-        }
+        };
+        let target_prefix = find_owning_prefix(&resolved, &runtime_prefixes).cloned();
         // Screen lockers like swaylock/hyprlock block until unlocked — spawn detached
         if *bin == "swaylock" || *bin == "hyprlock" {
-            match Command::new(bin)
+            let mut cmd = Command::new(&resolved);
+            apply_launch_env_for_target(&mut cmd, target_prefix.as_deref());
+            match cmd
                 .args(*args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -470,7 +702,9 @@ fn try_command_chain(candidates: &[(&str, &[&str])], action: &str) -> Result<(),
                 }
             }
         }
-        match Command::new(bin).args(*args).output() {
+        let mut cmd = Command::new(&resolved);
+        apply_launch_env_for_target(&mut cmd, target_prefix.as_deref());
+        match cmd.args(*args).output() {
             Ok(out) if out.status.success() => return Ok(()),
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -517,79 +751,6 @@ fn empty_xdg_trash_direct() -> Result<(), AppError> {
         }
     }
     Ok(())
-}
-
-fn collect_xdg_application_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !dirs.iter().any(|existing: &PathBuf| existing == &p) {
-            dirs.push(p);
-        }
-    };
-
-    if let Ok(xdg_home) = std::env::var("XDG_DATA_HOME") {
-        if !xdg_home.trim().is_empty() {
-            push_unique(PathBuf::from(xdg_home).join("applications"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = PathBuf::from(&home);
-        push_unique(home_path.join(".local/share/applications"));
-        push_unique(home_path.join(".local/share/flatpak/exports/share/applications"));
-    }
-
-    if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
-        for raw in xdg_dirs.split(':').filter(|s| !s.trim().is_empty()) {
-            push_unique(PathBuf::from(raw).join("applications"));
-        }
-    }
-
-    // Explicit fallbacks for standard, Flatpak, and Snap installs
-    for fallback in [
-        "/usr/local/share/applications",
-        "/usr/share/applications",
-        "/var/lib/flatpak/exports/share/applications",
-        "/var/lib/snapd/desktop/applications",
-    ] {
-        push_unique(PathBuf::from(fallback));
-    }
-
-    dirs
-}
-
-fn collect_xdg_icon_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if p.is_dir() && !roots.iter().any(|existing: &PathBuf| existing == &p) {
-            roots.push(p);
-        }
-    };
-
-    if let Ok(xdg_home) = std::env::var("XDG_DATA_HOME") {
-        if !xdg_home.trim().is_empty() {
-            push_unique(PathBuf::from(xdg_home).join("icons"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let hp = PathBuf::from(&home);
-        push_unique(hp.join(".local/share/icons"));
-        push_unique(hp.join(".icons"));
-        push_unique(hp.join(".local/share/flatpak/exports/share/icons"));
-    }
-    if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
-        for raw in xdg_dirs.split(':').filter(|s| !s.trim().is_empty()) {
-            push_unique(PathBuf::from(raw).join("icons"));
-        }
-    }
-    for fallback in [
-        "/var/lib/flatpak/exports/share/icons",
-        "/usr/local/share/icons",
-        "/usr/share/icons",
-        "/usr/share/pixmaps",
-    ] {
-        push_unique(PathBuf::from(fallback));
-    }
-    roots
 }
 
 fn detect_icon_theme() -> Option<String> {
@@ -645,6 +806,7 @@ fn resolve_and_cache_icon(
     icon_name: &str,
     icon_roots: &[PathBuf],
     active_theme: Option<&str>,
+    preferred_prefix: Option<&Path>,
     icon_cache_dir: &Path,
 ) -> Option<String> {
     let icon_name = icon_name.trim();
@@ -652,10 +814,18 @@ fn resolve_and_cache_icon(
         return None;
     }
 
-    // 1. Absolute path icon
+    // 1. Absolute path icon (check runtime/mounted prefix first when applicable)
     let direct_path = Path::new(icon_name);
-    if direct_path.is_absolute() && direct_path.is_file() {
-        return cache_icon_file(direct_path, icon_cache_dir);
+    if direct_path.is_absolute() {
+        if let Some(prefix) = preferred_prefix {
+            if let Some(mapped) =
+                remap_absolute_path_in_prefix(icon_name, prefix, true, |p| p.is_file())
+            {
+                return cache_icon_file(&mapped, icon_cache_dir);
+            }
+        } else if direct_path.is_file() {
+            return cache_icon_file(direct_path, icon_cache_dir);
+        }
     }
 
     // 2. Freedesktop theme lookup
@@ -739,6 +909,14 @@ fn resolve_and_cache_icon(
                 }
             }
         }
+
+        // Direct fallback for icons placed at the root of an icons dir (e.g. ~/.local/share/icons/app.png)
+        for ext in EXTS {
+            let candidate = root.join(format!("{stem}.{ext}"));
+            if candidate.is_file() {
+                return cache_icon_file(&candidate, icon_cache_dir);
+            }
+        }
     }
 
     None
@@ -768,32 +946,139 @@ fn cache_icon_file(source_path: &Path, icon_cache_dir: &Path) -> Option<String> 
     }
 }
 
-fn executable_exists(bin: &str) -> bool {
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+fn resolve_executable(bin: &str, extra_bin_dirs: &[PathBuf]) -> Option<PathBuf> {
     let trimmed = bin.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let p = Path::new(trimmed);
     if p.components().count() > 1 {
-        return p.is_file()
-            && std::fs::metadata(p)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false);
+        return is_executable_file(p).then(|| p.to_path_buf());
     }
-    let Ok(path_var) = std::env::var("PATH") else {
-        return false;
-    };
-    for dir in path_var.split(':') {
-        let candidate = Path::new(dir).join(trimmed);
-        if candidate.is_file()
-            && std::fs::metadata(&candidate)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        {
-            return true;
+
+    for dir in extra_bin_dirs {
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
         }
     }
-    false
+
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':').filter(|s| !s.trim().is_empty()) {
+            let candidate = Path::new(dir).join(trimmed);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let user_bin = Path::new(&home).join(".local/bin").join(trimmed);
+        if is_executable_file(&user_bin) {
+            return Some(user_bin);
+        }
+    }
+
+    for dir in HOST_FALLBACK_BIN_DIRS {
+        let candidate = Path::new(dir).join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+/// Resolve a system command preferring host binaries over copies inside `self_prefix`,
+/// falling back to normal PATH resolution if the command only exists inside the runtime.
+fn resolve_host_executable(bin: &str, self_prefix: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.components().count() > 1 {
+        return is_executable_file(p).then(|| p.to_path_buf());
+    }
+
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':').filter(|s| !s.trim().is_empty()) {
+            let dir_path = Path::new(dir);
+            if let Some(sp) = self_prefix {
+                if dir_path.starts_with(sp) {
+                    continue;
+                }
+            }
+            let candidate = dir_path.join(trimmed);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    for dir in HOST_FALLBACK_BIN_DIRS {
+        let candidate = Path::new(dir).join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    resolve_executable(trimmed, &[])
+}
+
+fn try_exec_exists(try_exec: &str, origin: &DesktopOrigin) -> bool {
+    let trimmed = try_exec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match origin {
+        DesktopOrigin::RuntimePrefix(prefix) => {
+            if trimmed.starts_with('/') {
+                remap_absolute_path_in_prefix(trimmed, prefix, true, is_executable_file).is_some()
+            } else {
+                let extra = collect_prefix_bin_dirs(prefix, |p| p.is_dir());
+                resolve_executable(trimmed, &extra).is_some()
+            }
+        }
+        DesktopOrigin::MountedHost(host_root) => {
+            if trimmed.starts_with('/') {
+                remap_absolute_path_in_prefix(trimmed, host_root, true, is_executable_file)
+                    .is_some()
+            } else {
+                let extra = collect_prefix_bin_dirs(host_root, |p| p.is_dir());
+                resolve_executable(trimmed, &extra).is_some()
+            }
+        }
+        DesktopOrigin::Host => resolve_executable(trimmed, &[]).is_some(),
+    }
+}
+
+fn exec_binary_available_locally(exec_line: &str) -> bool {
+    let tokens = split_shell_args(exec_line);
+    let mut idx = 0;
+    if tokens.first().map(|s| s.as_str()) == Some("env") {
+        idx = 1;
+        while idx < tokens.len() {
+            if let Some((k, _)) = tokens[idx].split_once('=') {
+                if !k.is_empty() && !k.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    tokens
+        .get(idx)
+        .map(|prog| resolve_executable(prog, &[]).is_some())
+        .unwrap_or(false)
 }
 
 fn clean_desktop_exec(raw: &str) -> String {
