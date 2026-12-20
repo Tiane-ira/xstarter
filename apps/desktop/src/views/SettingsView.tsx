@@ -17,6 +17,7 @@ import { ipc, type AppInfo, type AppSettings, type PluginStateRecord } from '../
 import { t } from '../core/i18n';
 import { formatPlatformDisplayName, formatShortcutForDisplay } from '../core/platform';
 import { getThemePresetLabel, THEME_PRESETS } from '../core/theme';
+import type { UpdateCheckOutcome } from '../core/updater';
 import type { UnifiedPluginRecord } from '../core/registry/types';
 import { ActionIcon } from '../components/ActionIcon';
 import { ConfirmDialog, type ConfirmDialogRequest } from '../components/ConfirmDialog';
@@ -38,6 +39,9 @@ interface SettingsViewProps {
   onTogglePlugin: (plugin: UnifiedPluginRecord, enabled: boolean) => Promise<void>;
   onUpdatePluginState: (record: PluginStateRecord) => Promise<void>;
   onReloadPlugins: () => Promise<void>;
+  updateOutcome: UpdateCheckOutcome | null;
+  checkingUpdate: boolean;
+  onCheckUpdates: (overrideFeedUrl?: string) => Promise<UpdateCheckOutcome>;
   showToast: (msg: string) => void;
 }
 
@@ -54,6 +58,9 @@ export function SettingsView({
   onTogglePlugin,
   onUpdatePluginState,
   onReloadPlugins,
+  updateOutcome,
+  checkingUpdate,
+  onCheckUpdates,
   showToast,
 }: SettingsViewProps) {
   const lang = settings.language;
@@ -179,8 +186,18 @@ export function SettingsView({
             setConfiguringPluginId(null);
           }}
         >
-          <Info size={15} />
+          <Info size={15} aria-hidden="true" />
           <span>{t(lang, 'tabAbout')}</span>
+          {updateOutcome?.status === 'available' && (
+            <>
+              <span className="update-dot inline" aria-hidden="true" />
+              <span className="visually-hidden">
+                {isZh
+                  ? `（发现新版本 v${updateOutcome.release.version}）`
+                  : ` (v${updateOutcome.release.version} available)`}
+              </span>
+            </>
+          )}
         </button>
       </aside>
 
@@ -754,6 +771,9 @@ export function SettingsView({
           <AboutSection
             settings={settings}
             appInfo={appInfo}
+            updateOutcome={updateOutcome}
+            checkingUpdate={checkingUpdate}
+            onCheckUpdates={onCheckUpdates}
             onUpdateSettings={onUpdateSettings}
             showToast={showToast}
           />

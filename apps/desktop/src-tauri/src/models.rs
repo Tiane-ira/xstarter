@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const DEFAULT_UPDATE_FEED_URL: &str =
+    "https://api.github.com/repos/Tiane-ira/xstarter/releases/latest";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -24,7 +27,7 @@ impl Default for AppSettings {
             theme_preset: "indigo".to_string(),
             language: "zh-CN".to_string(),
             registry_urls: vec![],
-            update_feed_url: String::new(),
+            update_feed_url: DEFAULT_UPDATE_FEED_URL.to_string(),
         }
     }
 }

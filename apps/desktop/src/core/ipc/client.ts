@@ -8,6 +8,7 @@ import {
   type ColorSchemeMode,
   type ThemePresetId,
 } from '../theme';
+import { DEFAULT_UPDATE_FEED_URL } from '../updater';
 
 export interface AppSettings {
   hotkey: string;
@@ -101,7 +102,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   themePreset: DEFAULT_THEME_PRESET,
   language: 'zh-CN',
   registryUrls: [],
-  updateFeedUrl: '',
+  updateFeedUrl: DEFAULT_UPDATE_FEED_URL,
 };
 
 export const ipc = {

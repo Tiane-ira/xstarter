@@ -97,6 +97,6 @@ jobs:
               - X11 会话原生支持全局快捷键（默认 `Alt+Space` / `Ctrl+Shift+V`）。
               - Wayland 会话请在桌面环境的系统快捷键中绑定 `xstarter --toggle` 与 `xstarter --clipboard`。
             - **Windows (x64)**: 下载 `*-setup.exe` 或 `*.msi`。
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

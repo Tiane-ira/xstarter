@@ -21,6 +21,7 @@ import {
 } from '../core/theme';
 import type { LauncherActionItem, UnifiedPluginRecord } from '../core/registry/types';
 import { routeSearchQuery } from '../core/router/engine';
+import { checkForUpdates, type UpdateCheckOutcome } from '../core/updater';
 import {
   queryExternalPluginWorker,
   terminateExternalPluginWorker,
@@ -49,6 +50,8 @@ export function App() {
   const [externalInlineItems, setExternalInlineItems] = useState<LauncherActionItem[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const [confirmReq, setConfirmReq] = useState<ConfirmDialogRequest | null>(null);
+  const [updateOutcome, setUpdateOutcome] = useState<UpdateCheckOutcome | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [systemPrefersDark, setSystemPrefersDark] = useState(() =>
     typeof window !== 'undefined'
       ? window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -58,6 +61,7 @@ export function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const startupUpdateCheckedRef = useRef(false);
   const activeViewRef = useRef<ActiveViewState>(activeView);
   activeViewRef.current = activeView;
 
@@ -124,6 +128,48 @@ export function App() {
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
+
+  const handleCheckUpdates = useCallback(
+    async (overrideFeedUrl?: string): Promise<UpdateCheckOutcome> => {
+      const currentVersion = appInfo?.version ?? '0.1.0';
+      const targetFeed = overrideFeedUrl ?? settings.updateFeedUrl;
+      setCheckingUpdate(true);
+      try {
+        const res = await checkForUpdates(
+          currentVersion,
+          targetFeed,
+          appInfo ? { os: appInfo.os, arch: appInfo.arch } : undefined,
+        );
+        setUpdateOutcome(res);
+        return res;
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [appInfo, settings.updateFeedUrl],
+  );
+
+  // Silent startup check once app info is ready; only surfaces a badge when a newer version exists
+  useEffect(() => {
+    if (!appInfo || startupUpdateCheckedRef.current) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
+      void checkForUpdates(appInfo.version, settings.updateFeedUrl, {
+        os: appInfo.os,
+        arch: appInfo.arch,
+      }).then((res) => {
+        if (!cancelled && res.status === 'available') {
+          setUpdateOutcome((prev) => prev ?? res);
+        }
+      });
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [appInfo, settings.updateFeedUrl]);
 
   // Listen to backend Tauri events (global shortcut show, tray settings, apps refreshed)
   useEffect(() => {
@@ -507,6 +553,8 @@ export function App() {
       ? plugins.find((p) => p.id === activeView.pluginId) ?? null
       : null;
   const selectedItem = results[selectedIndex] ?? null;
+  const availableUpdateVersion =
+    updateOutcome?.status === 'available' ? updateOutcome.release.version : null;
 
   return (
     <div className="launcher-shell" onKeyDown={handleKeyDown}>
@@ -577,12 +625,21 @@ export function App() {
           {activeView.kind !== 'settings' && (
             <button
               type="button"
-              className="btn-icon"
-              title={`${t(settings.language, 'settingsTitle')} (${isMacOs(currentOs) ? '⌘,' : 'Ctrl+,'})`}
-              aria-label={t(settings.language, 'settingsTitle')}
+              className={`btn-icon ${availableUpdateVersion ? 'btn-has-dot' : ''}`}
+              title={
+                availableUpdateVersion
+                  ? `${t(settings.language, 'settingsTitle')} (${settings.language === 'zh-CN' ? `发现新版本 v${availableUpdateVersion}` : `v${availableUpdateVersion} available`})`
+                  : `${t(settings.language, 'settingsTitle')} (${isMacOs(currentOs) ? '⌘,' : 'Ctrl+,'})`
+              }
+              aria-label={
+                availableUpdateVersion
+                  ? `${t(settings.language, 'settingsTitle')} - ${settings.language === 'zh-CN' ? `发现新版本 v${availableUpdateVersion}` : `v${availableUpdateVersion} available`}`
+                  : t(settings.language, 'settingsTitle')
+              }
               onClick={() => openSettings('plugins')}
             >
-              <SettingsIcon size={16} />
+              <SettingsIcon size={16} aria-hidden="true" />
+              {availableUpdateVersion && <span className="update-dot" aria-hidden="true" />}
             </button>
           )}
         </div>
@@ -675,6 +732,9 @@ export function App() {
           onTogglePlugin={handleTogglePlugin}
           onUpdatePluginState={handleUpdatePluginState}
           onReloadPlugins={handleReloadPlugins}
+          updateOutcome={updateOutcome}
+          checkingUpdate={checkingUpdate}
+          onCheckUpdates={handleCheckUpdates}
           showToast={showToast}
         />
       )}
