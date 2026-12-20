@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - name: macOS arm64 (.dmg)
-            os: macos-14
+            os: macos-15
             args: '--target aarch64-apple-darwin --bundles dmg'
           - name: Linux x64 (.deb)
             os: ubuntu-22.04
@@ -58,7 +58,7 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'macos-14' && 'aarch64-apple-darwin' || '' }}
+          targets: ${{ startsWith(matrix.os, 'macos-') && 'aarch64-apple-darwin' || '' }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
