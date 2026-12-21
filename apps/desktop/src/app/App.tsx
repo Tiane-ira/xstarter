@@ -138,6 +138,11 @@ export function App() {
     setPluginStates(states);
     setApps(appList);
     setUsageStats(stats);
+    if (info.initialView === 'clipboard') {
+      setActiveView({ kind: 'plugin', pluginId: 'builtin.clipboard' });
+    } else if (info.initialView === 'settings') {
+      setActiveView({ kind: 'settings', tab: 'plugins' });
+    }
   }, []);
 
   useEffect(() => {
@@ -550,8 +555,12 @@ export function App() {
 
   // Settings & plugin mutations
   const handleUpdateSettings = async (next: AppSettings) => {
-    const saved = await ipc.updateSettings(next);
-    setSettings(saved);
+    try {
+      const saved = await ipc.updateSettings(next);
+      setSettings(saved);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleUpdateHotkey = async (hotkey: string) => {
@@ -818,6 +827,7 @@ export function App() {
               settings,
               pluginState: activePlugin.state,
               platformOs: currentOs,
+              globalShortcutsSupported,
               onUpdateSettings: handleUpdateSettings,
               onUpdatePluginState: handleUpdatePluginState,
               onCloseView: () => {

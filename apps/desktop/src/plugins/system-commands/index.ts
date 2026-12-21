@@ -1,6 +1,6 @@
 import { ipc, type SystemCommandKind } from '../../core/ipc/client';
 import { scoreTextMatch } from '../../core/matching/fuzzy';
-import { isMacOs } from '../../core/platform';
+import { detectRuntimePlatform } from '../../core/platform';
 import type { BuiltinPluginDefinition, LauncherActionItem } from '../../core/registry/types';
 
 interface SystemActionDef {
@@ -108,14 +108,16 @@ export const systemCommandsPlugin: BuiltinPluginDefinition = {
     if (!q) return [];
 
     const isZh = ctx.settings.language === 'zh-CN';
-    const onMac = isMacOs(ctx.platformOs);
+    const platform = detectRuntimePlatform(ctx.platformOs);
+    const onMac = platform === 'macos';
+    const useTrashWordEn = platform === 'macos' || platform === 'linux';
     const confirmDestructive = ctx.pluginState.config.confirmDestructive !== false;
     const items: LauncherActionItem[] = [];
 
     for (const action of SYSTEM_ACTIONS) {
       const title = isZh
         ? (onMac && action.macTitleZh ? action.macTitleZh : action.titleZh)
-        : (onMac && action.macTitleEn ? action.macTitleEn : action.titleEn);
+        : (useTrashWordEn && action.macTitleEn ? action.macTitleEn : action.titleEn);
       const confirmDesc = isZh
         ? (onMac && action.macDescZh ? action.macDescZh : action.descZh)
         : (onMac && action.macDescEn ? action.macDescEn : action.descEn);
@@ -147,7 +149,7 @@ export const systemCommandsPlugin: BuiltinPluginDefinition = {
                 ? onMac
                   ? '废纸篓已清倒'
                   : '回收站已清空'
-                : onMac
+                : useTrashWordEn
                   ? 'Trash emptied'
                   : 'Recycle bin emptied',
             );

@@ -21,6 +21,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, STGM_READ,
 };
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Shell::{
@@ -62,6 +63,12 @@ impl Drop for ComGuard {
 }
 
 pub struct WindowsAdapter;
+
+/// Returns the current Win32 clipboard sequence number so the watcher avoids opening
+/// and hashing clipboard contents every poll interval when nothing changed.
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
 
 #[derive(Debug, Deserialize)]
 struct StartAppItem {

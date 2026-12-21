@@ -25,7 +25,7 @@
         "alwaysOnTop": true,
         "center": false,
         "skipTaskbar": true,
-        "visible": true,
+        "visible": false,
         "shadow": true
       }
     ],

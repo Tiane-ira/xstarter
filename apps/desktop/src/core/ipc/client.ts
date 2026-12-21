@@ -30,6 +30,7 @@ export interface AppInfo {
   sessionType?: string | null;
   globalShortcutsSupported: boolean;
   runtimePrefix?: string | null;
+  initialView?: string | null;
 }
 
 export interface InstalledExternalPlugin {
@@ -118,6 +119,7 @@ export const ipc = {
         sessionType: null,
         globalShortcutsSupported: true,
         runtimePrefix: null,
+        initialView: null,
       };
     }
     return invoke<AppInfo>('get_app_info');

@@ -44,6 +44,7 @@ export interface BuiltinPluginViewProps {
   settings: AppSettings;
   pluginState: PluginStateRecord;
   platformOs?: string;
+  globalShortcutsSupported?: boolean;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onUpdatePluginState: (next: PluginStateRecord) => Promise<void>;
   onCloseView: () => void;

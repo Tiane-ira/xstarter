@@ -11,6 +11,8 @@ export function ClipboardView({
   query,
   settings,
   pluginState,
+  platformOs,
+  globalShortcutsSupported,
   onUpdatePluginState,
   showToast,
   hideWindow,
@@ -215,6 +217,8 @@ export function ClipboardView({
           <ClipboardSettings
             language={settings.language}
             pluginState={pluginState}
+            platformOs={platformOs}
+            globalShortcutsSupported={globalShortcutsSupported}
             onUpdatePluginState={onUpdatePluginState}
             showToast={showToast}
           />

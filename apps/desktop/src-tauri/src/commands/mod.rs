@@ -19,6 +19,11 @@ use crate::AppState;
 
 #[tauri::command]
 pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
+    let initial_view = state
+        .pending_initial_view
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
     AppInfo {
         name: "xstarter".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -30,6 +35,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
         session_type: crate::platform::detect_session_type(),
         global_shortcuts_supported: crate::platform::is_global_shortcut_supported(),
         runtime_prefix: crate::platform::detect_runtime_prefix(),
+        initial_view,
     }
 }
 
@@ -48,16 +54,27 @@ pub fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, AppError> {
-    // Sync autostart with OS
+    let prev = state.db.get_settings().unwrap_or_default();
     let autolaunch = app.autolaunch();
-    if settings.autostart {
-        let _ = autolaunch.enable();
-        #[cfg(target_os = "linux")]
-        crate::platform::linux::patch_autostart_entry_for_runtime();
-    } else {
-        let _ = autolaunch.disable();
+    let os_enabled = autolaunch.is_enabled().unwrap_or(prev.autostart);
+
+    if settings.autostart != prev.autostart || settings.autostart != os_enabled {
+        if settings.autostart {
+            autolaunch
+                .enable()
+                .map_err(|e| AppError::Platform(format!("Failed to enable autostart: {e}")))?;
+            #[cfg(target_os = "linux")]
+            crate::platform::linux::patch_autostart_entry_for_runtime();
+        } else {
+            autolaunch
+                .disable()
+                .map_err(|e| AppError::Platform(format!("Failed to disable autostart: {e}")))?;
+        }
     }
     state.db.save_settings(&settings)?;
+    if settings.language != prev.language || settings.hotkey != prev.hotkey {
+        crate::refresh_tray_ui(&app, &settings);
+    }
     Ok(settings)
 }
 
@@ -71,6 +88,7 @@ pub fn update_global_shortcut(
     let mut settings = state.db.get_settings()?;
     settings.hotkey = trimmed;
     state.db.save_settings(&settings)?;
+    crate::refresh_tray_ui(&app, &settings);
     Ok(settings)
 }
 
@@ -104,6 +122,11 @@ pub fn set_window_size(app: AppHandle, width: f64, height: f64) -> Result<(), Ap
 
         win.set_size(Size::Logical(LogicalSize::new(w, h)))
             .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        // Only adjust window position while visible; hidden windows are repositioned on show.
+        if !win.is_visible().unwrap_or(false) {
+            return Ok(());
+        }
 
         // Keep horizontally centered when width changes and ensure bottom never clips off-screen
         if let Some(monitor) = monitor {

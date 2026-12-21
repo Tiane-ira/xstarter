@@ -544,32 +544,42 @@ pub fn patch_autostart_entry_for_runtime() {
     let Some(self_prefix) = detect_self_runtime_prefix() else {
         return;
     };
-    let config_home = std::env::var("XDG_CONFIG_HOME")
+    let mut autostart_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(xdg_cfg) = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")));
-    let Some(config_home) = config_home else {
+    {
+        autostart_dirs.push(PathBuf::from(xdg_cfg).join("autostart"));
+    }
+    // `auto-launch` writes directly to `$HOME/.config/autostart` even when `XDG_CONFIG_HOME` is set
+    if let Ok(home) = std::env::var("HOME") {
+        let default_dir = PathBuf::from(home).join(".config").join("autostart");
+        if !autostart_dirs.contains(&default_dir) {
+            autostart_dirs.push(default_dir);
+        }
+    }
+    if autostart_dirs.is_empty() {
         return;
-    };
+    }
 
-    let autostart_dir = config_home.join("autostart");
     let lib_dirs = collect_prefix_lib_dirs(&self_prefix, |p| p.is_dir());
     let appimage = std::env::var("APPIMAGE").ok();
 
-    for name in ["xstarter.desktop", "com.xstarter.app.desktop"] {
-        let desktop_path = autostart_dir.join(name);
-        if !desktop_path.is_file() {
-            continue;
-        }
-        if let Ok(content) = std::fs::read_to_string(&desktop_path) {
-            if let Some(patched) = patch_autostart_desktop_content(
-                &content,
-                &self_prefix,
-                &lib_dirs,
-                appimage.as_deref(),
-            ) {
-                let _ = std::fs::write(&desktop_path, patched);
+    for autostart_dir in autostart_dirs {
+        for name in ["xstarter.desktop", "com.xstarter.app.desktop"] {
+            let desktop_path = autostart_dir.join(name);
+            if !desktop_path.is_file() {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&desktop_path) {
+                if let Some(patched) = patch_autostart_desktop_content(
+                    &content,
+                    &self_prefix,
+                    &lib_dirs,
+                    appimage.as_deref(),
+                ) {
+                    let _ = std::fs::write(&desktop_path, patched);
+                }
             }
         }
     }

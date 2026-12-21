@@ -43,6 +43,8 @@ pub struct AppInfo {
     pub global_shortcuts_supported: bool,
     /// On Linux: detected user-space runtime prefix (e.g. ~/runtime via apt-local), if any
     pub runtime_prefix: Option<String>,
+    /// Optional initial view requested via CLI on cold start ("clipboard" | "settings")
+    pub initial_view: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

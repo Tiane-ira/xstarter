@@ -68,6 +68,8 @@ impl ClipboardService {
             let mut clipboard: Option<Clipboard> = None;
             #[cfg(target_os = "macos")]
             let mut last_change_count: Option<isize> = None;
+            #[cfg(target_os = "windows")]
+            let mut last_seq_num: Option<u32> = None;
 
             loop {
                 std::thread::sleep(Duration::from_millis(550));
@@ -77,7 +79,7 @@ impl ClipboardService {
                     continue;
                 }
 
-                // On macOS, skip reading/hashing completely if NSPasteboard changeCount did not change
+                // Skip opening/hashing clipboard if the OS sequence/change counter did not advance
                 #[cfg(target_os = "macos")]
                 {
                     let count = crate::platform::macos::pasteboard_change_count();
@@ -85,6 +87,14 @@ impl ClipboardService {
                         continue;
                     }
                     last_change_count = Some(count);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let seq = crate::platform::windows::clipboard_sequence_number();
+                    if seq != 0 && last_seq_num == Some(seq) {
+                        continue;
+                    }
+                    last_seq_num = Some(seq);
                 }
 
                 if clipboard.is_none() {

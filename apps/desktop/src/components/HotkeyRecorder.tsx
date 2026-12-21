@@ -3,6 +3,20 @@ import { Keyboard, RotateCcw, X } from 'lucide-react';
 import { t, type Language } from '../core/i18n';
 import { formatShortcutForDisplay } from '../core/platform';
 
+const PHYSICAL_CODE_MAP: Record<string, string> = {
+  Backquote: 'Backquote',
+  Minus: 'Minus',
+  Equal: 'Equal',
+  BracketLeft: 'BracketLeft',
+  BracketRight: 'BracketRight',
+  Backslash: 'Backslash',
+  Semicolon: 'Semicolon',
+  Quote: 'Quote',
+  Comma: 'Comma',
+  Period: 'Period',
+  Slash: 'Slash',
+};
+
 export function keyEventToShortcut(e: KeyboardEvent): string | null {
   const mods: string[] = [];
   if (e.ctrlKey) mods.push('Ctrl');
@@ -10,7 +24,7 @@ export function keyEventToShortcut(e: KeyboardEvent): string | null {
   if (e.shiftKey) mods.push('Shift');
   if (e.metaKey) mods.push('Super');
 
-  const ignored = new Set(['Control', 'Alt', 'Shift', 'Meta', 'OS']);
+  const ignored = new Set(['Control', 'Alt', 'AltGraph', 'Shift', 'Meta', 'OS', 'Dead']);
   if (ignored.has(e.key)) return null;
   if (mods.length === 0) return null;
 
@@ -18,6 +32,7 @@ export function keyEventToShortcut(e: KeyboardEvent): string | null {
   if (e.code === 'Space' || key === ' ') key = 'Space';
   else if (e.code.startsWith('Key')) key = e.code.slice(3);
   else if (e.code.startsWith('Digit')) key = e.code.slice(5);
+  else if (e.code in PHYSICAL_CODE_MAP) key = PHYSICAL_CODE_MAP[e.code];
   else if (key.length === 1) key = key.toUpperCase();
 
   return [...mods, key].join('+');

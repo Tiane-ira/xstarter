@@ -8,12 +8,15 @@ mod services;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::http::Response;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Position, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Monitor, Position, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+#[cfg(target_os = "linux")]
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::db::Database;
@@ -24,10 +27,42 @@ use crate::services::clipboard::ClipboardService;
 use crate::services::plugin_manager::PluginManager;
 
 pub const CLIPBOARD_PLUGIN_ID: &str = "builtin.clipboard";
+pub const MAIN_TRAY_ID: &str = "main-tray";
 #[cfg(target_os = "macos")]
 pub const DEFAULT_CLIPBOARD_HOTKEY: &str = "Alt+Shift+V";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_CLIPBOARD_HOTKEY: &str = "Ctrl+Shift+V";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchAction {
+    Autostart,
+    Show,
+    Toggle,
+    Clipboard,
+    Settings,
+}
+
+pub fn parse_launch_action<I, S>(args: I) -> LaunchAction
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut is_autostart = false;
+    for raw in args {
+        match raw.as_ref() {
+            "--clipboard" => return LaunchAction::Clipboard,
+            "--settings" => return LaunchAction::Settings,
+            "--toggle" => return LaunchAction::Toggle,
+            "--autostart" | "--hidden" | "--minimized" => is_autostart = true,
+            _ => {}
+        }
+    }
+    if is_autostart {
+        LaunchAction::Autostart
+    } else {
+        LaunchAction::Show
+    }
+}
 
 #[derive(Default)]
 pub struct RegisteredShortcuts {
@@ -45,6 +80,8 @@ pub struct AppState {
     pub cache_dir: PathBuf,
     pub suppress_blur_hide: AtomicBool,
     pub shortcuts: Mutex<RegisteredShortcuts>,
+    pub last_blur_hide: Mutex<Option<Instant>>,
+    pub pending_initial_view: Mutex<Option<String>>,
 }
 
 /// Reference height of the expanded launcher (8 results / plugin view) used to anchor
@@ -52,14 +89,28 @@ pub struct AppState {
 /// bar never jumps vertically while typing.
 const EXPANDED_REFERENCE_HEIGHT: f64 = 540.0;
 
-pub fn position_launcher_window(win: &WebviewWindow, target_width: Option<f64>) {
-    let monitor = win
-        .current_monitor()
+fn resolve_target_monitor(win: &WebviewWindow) -> Option<Monitor> {
+    if let (Ok(cursor), Ok(monitors)) = (win.cursor_position(), win.available_monitors()) {
+        for monitor in monitors {
+            let pos = monitor.position();
+            let size = monitor.size();
+            let left = pos.x as f64;
+            let top = pos.y as f64;
+            let right = left + size.width as f64;
+            let bottom = top + size.height as f64;
+            if cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom {
+                return Some(monitor);
+            }
+        }
+    }
+    win.current_monitor()
         .ok()
         .flatten()
-        .or_else(|| win.primary_monitor().ok().flatten());
+        .or_else(|| win.primary_monitor().ok().flatten())
+}
 
-    let Some(monitor) = monitor else {
+pub fn position_launcher_window(win: &WebviewWindow, target_width: Option<f64>) {
+    let Some(monitor) = resolve_target_monitor(win) else {
         let _ = win.center();
         return;
     };
@@ -82,28 +133,82 @@ pub fn position_launcher_window(win: &WebviewWindow, target_width: Option<f64>) 
     let _ = win.set_position(Position::Logical(LogicalPosition::new(x, y)));
 }
 
-pub fn show_launcher_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let visible = win.is_visible().unwrap_or(false);
-        if !visible {
-            position_launcher_window(&win, None);
-            let _ = win.show();
-        }
-        let _ = win.set_focus();
-        let _ = app.emit("xstarter://window-shown", ());
+fn present_launcher_window(app: &AppHandle, target_width: Option<f64>) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let visible = win.is_visible().unwrap_or(false);
+    let _ = win.unminimize();
+    if !visible {
+        position_launcher_window(&win, target_width);
+        let _ = win.show();
     }
+    let _ = win.set_focus();
+
+    // On Linux GTK/tao, `win.show()` queues `WindowRequest::Visible(true)` asynchronously while
+    // `win.set_focus()` checks `self.window.get_visible()` synchronously and drops the focus call
+    // if the window was hidden. Re-assert focus on the main thread right after GTK maps it.
+    #[cfg(target_os = "linux")]
+    if !visible {
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            let app_inner = app_clone.clone();
+            let _ = app_clone.run_on_main_thread(move || {
+                if let Some(w) = app_inner.get_webview_window("main") {
+                    if w.is_visible().unwrap_or(false) {
+                        let _ = w.set_focus();
+                    }
+                }
+            });
+        });
+    }
+}
+
+pub fn show_launcher_window(app: &AppHandle) {
+    present_launcher_window(app, None);
+    let _ = app.emit("xstarter://window-shown", ());
 }
 
 pub fn toggle_launcher_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false);
-        if visible {
+        let focused = win.is_focused().unwrap_or(false);
+        if visible && focused {
             let _ = win.hide();
         } else {
-            position_launcher_window(&win, None);
-            let _ = win.show();
-            let _ = win.set_focus();
+            present_launcher_window(app, None);
             let _ = app.emit("xstarter://window-shown", ());
+        }
+    }
+}
+
+pub fn toggle_launcher_from_tray(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let just_hidden_by_blur = state
+        .last_blur_hide
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            let recent = g
+                .map(|t| t.elapsed() < Duration::from_millis(300))
+                .unwrap_or(false);
+            if recent {
+                *g = None;
+            }
+            Some(recent)
+        })
+        .unwrap_or(false);
+
+    if just_hidden_by_blur {
+        return;
+    }
+
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+        } else {
+            show_launcher_window(app);
         }
     }
 }
@@ -115,13 +220,89 @@ pub fn toggle_clipboard_window(app: &AppHandle) {
         if visible && focused {
             let _ = app.emit("xstarter://open-clipboard", true);
         } else {
-            if !visible {
-                position_launcher_window(&win, Some(780.0));
-            }
-            let _ = win.show();
-            let _ = win.set_focus();
+            present_launcher_window(app, Some(780.0));
             let _ = app.emit("xstarter://open-clipboard", false);
         }
+    }
+}
+
+fn format_shortcut_for_tray(hotkey: &str, is_macos: bool) -> String {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() || !is_macos {
+        return trimmed.to_string();
+    }
+    trimmed
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "⌃".to_string(),
+            "alt" | "option" => "⌥".to_string(),
+            "shift" => "⇧".to_string(),
+            "super" | "meta" | "cmd" | "command" => "⌘".to_string(),
+            "space" => "Space".to_string(),
+            _ => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+pub fn format_tray_tooltip(hotkey: &str, global_shortcuts_supported: bool, is_macos: bool) -> String {
+    if !global_shortcuts_supported {
+        return "xstarter".to_string();
+    }
+    let formatted = format_shortcut_for_tray(hotkey, is_macos);
+    if formatted.is_empty() {
+        "xstarter".to_string()
+    } else {
+        format!("xstarter ({formatted})")
+    }
+}
+
+fn build_tray_menu(app: &AppHandle, language: &str) -> tauri::Result<Menu<tauri::Wry>> {
+    let is_en = language.eq_ignore_ascii_case("en-US");
+    let toggle_i = MenuItem::with_id(
+        app,
+        "toggle",
+        if is_en { "Show / Hide xstarter" } else { "显示 / 隐藏 xstarter" },
+        true,
+        None::<&str>,
+    )?;
+    let settings_i = MenuItem::with_id(
+        app,
+        "settings",
+        if is_en { "Settings & Plugins" } else { "设置与插件管理" },
+        true,
+        None::<&str>,
+    )?;
+    let about_i = MenuItem::with_id(
+        app,
+        "about",
+        if is_en { "About & Updates" } else { "关于与检查更新" },
+        true,
+        None::<&str>,
+    )?;
+    let quit_i = MenuItem::with_id(
+        app,
+        "quit",
+        if is_en { "Quit xstarter" } else { "退出 xstarter" },
+        true,
+        None::<&str>,
+    )?;
+    Menu::with_items(app, &[&toggle_i, &settings_i, &about_i, &quit_i])
+}
+
+pub fn refresh_tray_ui(app: &AppHandle, settings: &crate::models::AppSettings) {
+    if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
+        if let Ok(menu) = build_tray_menu(app, &settings.language) {
+            let _ = tray.set_menu(Some(menu));
+        }
+        let tooltip = format_tray_tooltip(
+            &settings.hotkey,
+            crate::platform::is_global_shortcut_supported(),
+            cfg!(target_os = "macos"),
+        );
+        let _ = tray.set_tooltip(Some(tooltip));
     }
 }
 
@@ -265,27 +446,22 @@ fn handle_global_shortcut(app: &AppHandle, triggered: Shortcut) {
 }
 
 pub fn show_launcher_settings(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        position_launcher_window(&win, Some(780.0));
-        let _ = win.show();
-        let _ = win.set_focus();
-        let _ = app.emit("xstarter://open-settings", ());
-    }
+    present_launcher_window(app, Some(780.0));
+    let _ = app.emit("xstarter://open-settings", ());
 }
 
 pub fn show_launcher_about(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        position_launcher_window(&win, Some(780.0));
-        let _ = win.show();
-        let _ = win.set_focus();
-        let _ = app.emit("xstarter://open-about", ());
-    }
+    present_launcher_window(app, Some(780.0));
+    let _ = app.emit("xstarter://open-about", ());
 }
 
 fn parse_xplugin_uri(uri: &tauri::http::Uri) -> Option<(String, String)> {
     let host = uri.host().unwrap_or("");
     let raw_path = uri.path().trim_start_matches('/');
-    if host.is_empty() || host.eq_ignore_ascii_case("xplugin.localhost") {
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("xplugin.localhost")
+        || host.eq_ignore_ascii_case("localhost")
+    {
         let mut parts = raw_path.splitn(2, '/');
         let plugin_id = parts.next()?.to_string();
         let rel = parts.next().unwrap_or("index.html").to_string();
@@ -304,14 +480,13 @@ fn parse_xplugin_uri(uri: &tauri::http::Uri) -> Option<(String, String)> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            if argv.iter().any(|a| a == "--clipboard") {
-                toggle_clipboard_window(app);
-            } else if argv.iter().any(|a| a == "--settings") {
-                show_launcher_settings(app);
-            } else if argv.iter().any(|a| a == "--toggle") {
-                toggle_launcher_window(app);
-            } else {
-                show_launcher_window(app);
+            match parse_launch_action(argv.iter().skip(1)) {
+                LaunchAction::Clipboard => toggle_clipboard_window(app),
+                LaunchAction::Settings => show_launcher_settings(app),
+                LaunchAction::Toggle => toggle_launcher_window(app),
+                // Duplicate autostart invocation while already running: stay silent in tray
+                LaunchAction::Autostart => {}
+                LaunchAction::Show => show_launcher_window(app),
             }
         }))
         .plugin(tauri_plugin_opener::init())
@@ -379,6 +554,12 @@ pub fn run() {
             let plugins = Arc::new(PluginManager::new(data_dir.join("plugins")));
 
             let settings = db.get_settings().unwrap_or_default();
+            let launch_action = parse_launch_action(std::env::args().skip(1));
+            let initial_view = match launch_action {
+                LaunchAction::Clipboard => Some("clipboard".to_string()),
+                LaunchAction::Settings => Some("settings".to_string()),
+                _ => None,
+            };
 
             let state = AppState {
                 db: Arc::clone(&db),
@@ -390,8 +571,16 @@ pub fn run() {
                 cache_dir,
                 suppress_blur_hide: AtomicBool::new(false),
                 shortcuts: Mutex::new(RegisteredShortcuts::default()),
+                last_blur_hide: Mutex::new(None),
+                pending_initial_view: Mutex::new(initial_view),
             };
             app.manage(state);
+
+            // Keep Linux user-space runtime autostart entry in sync if autostart is enabled
+            #[cfg(target_os = "linux")]
+            if app.autolaunch().is_enabled().unwrap_or(false) {
+                crate::platform::linux::patch_autostart_entry_for_runtime();
+            }
 
             // Register saved global shortcuts (launcher default Alt+Space, clipboard default Ctrl+Shift+V)
             {
@@ -420,19 +609,18 @@ pub fn run() {
             }
 
             // Build system tray icon & menu
-            let toggle_i = MenuItem::with_id(app, "toggle", "显示 / 隐藏 xstarter", true, None::<&str>)?;
-            let settings_i = MenuItem::with_id(app, "settings", "设置与插件管理", true, None::<&str>)?;
-            let about_i = MenuItem::with_id(app, "about", "关于与检查更新", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "退出 xstarter", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle_i, &settings_i, &about_i, &quit_i])?;
-
-            let tray_tooltip = format!("xstarter ({})", settings.hotkey);
-            let mut tray_builder = TrayIconBuilder::new()
+            let menu = build_tray_menu(app.handle(), &settings.language)?;
+            let tray_tooltip = format_tray_tooltip(
+                &settings.hotkey,
+                crate::platform::is_global_shortcut_supported(),
+                cfg!(target_os = "macos"),
+            );
+            let mut tray_builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
                 .menu(&menu)
                 .tooltip(&tray_tooltip)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "toggle" => toggle_launcher_window(app),
+                    "toggle" => toggle_launcher_from_tray(app),
                     "settings" => show_launcher_settings(app),
                     "about" => show_launcher_about(app),
                     "quit" => app.exit(0),
@@ -445,7 +633,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        toggle_launcher_window(tray.app_handle());
+                        toggle_launcher_from_tray(tray.app_handle());
                     }
                 });
 
@@ -459,22 +647,43 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            // Position launcher at ergonomic upper-center anchor; hide if launched via OS autostart
-            let is_autostart = std::env::args().any(|a| a == "--autostart");
+            // Main window starts hidden (`visible: false` in tauri.conf.json) so autostart never
+            // flashes or stays open on Linux/Windows/macOS. Only present it for interactive launches.
             if let Some(win) = app.get_webview_window("main") {
                 #[cfg(target_os = "macos")]
                 crate::platform::macos::configure_launcher_window(&win);
+                #[cfg(target_os = "linux")]
+                let _ = win.set_visible_on_all_workspaces(true);
 
-                position_launcher_window(&win, Some(720.0));
-                if is_autostart {
-                    let _ = win.hide();
+                let initial_width = match launch_action {
+                    LaunchAction::Clipboard | LaunchAction::Settings => Some(780.0),
+                    _ => Some(720.0),
+                };
+                position_launcher_window(&win, initial_width);
+
+                match launch_action {
+                    LaunchAction::Autostart => {}
+                    LaunchAction::Clipboard => {
+                        present_launcher_window(app.handle(), Some(780.0));
+                    }
+                    LaunchAction::Settings => {
+                        present_launcher_window(app.handle(), Some(780.0));
+                    }
+                    LaunchAction::Show | LaunchAction::Toggle => {
+                        show_launcher_window(app.handle());
+                    }
                 }
             }
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::Focused(false) = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                // Keep tray launcher alive on Alt+F4 / Cmd+W / WM close across all platforms
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            WindowEvent::Focused(false) => {
                 let app = window.app_handle();
                 let state = app.state::<AppState>();
                 if state.suppress_blur_hide.load(Ordering::SeqCst) {
@@ -485,10 +694,14 @@ pub fn run() {
                     .get_settings()
                     .map(|s| s.hide_on_blur)
                     .unwrap_or(true);
-                if should_hide {
+                if should_hide && window.is_visible().unwrap_or(false) {
+                    if let Ok(mut g) = state.last_blur_hide.lock() {
+                        *g = Some(Instant::now());
+                    }
                     let _ = window.hide();
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
@@ -554,5 +767,72 @@ mod tests {
             extract_clipboard_hotkey(&json!({ "hotkey": " Ctrl+Alt+V " })),
             "Ctrl+Alt+V"
         );
+    }
+
+    #[test]
+    fn parses_launch_action_cli_flags_consistently() {
+        assert_eq!(parse_launch_action::<_, &str>([]), LaunchAction::Show);
+        assert_eq!(parse_launch_action(["--autostart"]), LaunchAction::Autostart);
+        assert_eq!(parse_launch_action(["--hidden"]), LaunchAction::Autostart);
+        assert_eq!(parse_launch_action(["--minimized"]), LaunchAction::Autostart);
+        assert_eq!(parse_launch_action(["--toggle"]), LaunchAction::Toggle);
+        assert_eq!(parse_launch_action(["--clipboard"]), LaunchAction::Clipboard);
+        assert_eq!(parse_launch_action(["--settings"]), LaunchAction::Settings);
+        // Explicit interactive flags take precedence over --autostart
+        assert_eq!(
+            parse_launch_action(["--autostart", "--clipboard"]),
+            LaunchAction::Clipboard
+        );
+    }
+
+    #[test]
+    fn formats_tray_tooltip_per_platform_and_session() {
+        assert_eq!(format_tray_tooltip("Alt+Space", true, false), "xstarter (Alt+Space)");
+        assert_eq!(format_tray_tooltip("Alt+Space", true, true), "xstarter (⌥Space)");
+        assert_eq!(format_tray_tooltip("Super+Shift+K", true, true), "xstarter (⌘⇧K)");
+        assert_eq!(format_tray_tooltip("Alt+Space", false, false), "xstarter");
+        assert_eq!(format_tray_tooltip("", true, false), "xstarter");
+    }
+
+    #[test]
+    fn parses_xplugin_uri_across_windows_macos_and_linux_forms() {
+        let win_uri: tauri::http::Uri = "http://xplugin.localhost/com.demo.p/index.html".parse().unwrap();
+        assert_eq!(
+            parse_xplugin_uri(&win_uri),
+            Some(("com.demo.p".to_string(), "index.html".to_string()))
+        );
+        let unix_uri: tauri::http::Uri = "xplugin://com.demo.p/assets/icon.svg".parse().unwrap();
+        assert_eq!(
+            parse_xplugin_uri(&unix_uri),
+            Some(("com.demo.p".to_string(), "assets/icon.svg".to_string()))
+        );
+        let localhost_uri: tauri::http::Uri = "xplugin://localhost/com.demo.p/index.html".parse().unwrap();
+        assert_eq!(
+            parse_xplugin_uri(&localhost_uri),
+            Some(("com.demo.p".to_string(), "index.html".to_string()))
+        );
+    }
+
+    #[test]
+    fn physical_punctuation_shortcuts_parse_in_global_shortcut() {
+        for key in [
+            "Backquote",
+            "Minus",
+            "Equal",
+            "BracketLeft",
+            "BracketRight",
+            "Backslash",
+            "Semicolon",
+            "Quote",
+            "Comma",
+            "Period",
+            "Slash",
+        ] {
+            let combo = format!("Alt+{key}");
+            assert!(
+                combo.parse::<Shortcut>().is_ok(),
+                "expected {combo} to parse as valid Shortcut"
+            );
+        }
     }
 }
