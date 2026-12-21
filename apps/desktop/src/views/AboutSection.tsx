@@ -213,7 +213,7 @@ export function AboutSection({
     if (onCheckUpdates) {
       res = await onCheckUpdates();
     } else {
-      const currentVersion = appInfo?.version ?? '0.1.0';
+      const currentVersion = appInfo?.version ?? '0.0.1';
       setLocalChecking(true);
       try {
         res = await checkForUpdates(
@@ -270,7 +270,7 @@ export function AboutSection({
 
   const copyDiagnostics = () => {
     const lines = [
-      `xstarter: v${appInfo?.version ?? '0.1.0'}`,
+      `xstarter: v${appInfo?.version ?? '0.0.1'}`,
       `Platform: ${platformDisplay}`,
       `Tauri: v${appInfo?.tauriVersion ?? '2.x'}`,
       ...(appInfo?.runtimePrefix ? [`Runtime: ${appInfo.runtimePrefix}`] : []),
@@ -306,7 +306,7 @@ export function AboutSection({
         <div className="about-hero-text">
           <div className="about-title-row">
             <h2 className="section-title">{appInfo?.name ?? 'xstarter'}</h2>
-            <span className="version-pill">v{appInfo?.version ?? '0.1.0'}</span>
+            <span className="version-pill">v{appInfo?.version ?? '0.0.1'}</span>
           </div>
           <p className="section-desc">
             {isZh ? '轻量级跨平台效率启动器' : 'Lightweight extensible desktop launcher'}

@@ -1,6 +1,6 @@
 {
   "name": "@xstarter/plugin-sdk",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "TypeScript SDK and sandbox bridge for xstarter plugins",
   "type": "module",
   "main": "./dist/index.js",

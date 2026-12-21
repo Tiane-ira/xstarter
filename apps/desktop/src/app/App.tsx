@@ -150,7 +150,7 @@ export function App() {
   }, [loadBootstrap]);
 
   const handleCheckUpdates = useCallback(async (): Promise<UpdateCheckOutcome> => {
-    const currentVersion = appInfo?.version ?? '0.1.0';
+    const currentVersion = appInfo?.version ?? '0.0.1';
     updateAbortRef.current?.abort();
     const controller = new AbortController();
     updateAbortRef.current = controller;
