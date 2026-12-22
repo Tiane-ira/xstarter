@@ -205,6 +205,8 @@ pub fn set_plugin_enabled(
     if plugin_id == crate::CLIPBOARD_PLUGIN_ID {
         let (_, cb_hotkey) = crate::get_clipboard_shortcut_config(&state.db);
         let _ = crate::apply_clipboard_shortcut(&app, &state, enabled, &cb_hotkey);
+    } else if plugin_id == crate::APPLICATION_PLUGIN_ID && enabled {
+        state.apps.notify_check_now();
     }
     Ok(())
 }
@@ -226,7 +228,11 @@ pub fn update_plugin_state(
             res?;
         }
     }
-    state.db.upsert_plugin_state(&record)
+    state.db.upsert_plugin_state(&record)?;
+    if record.plugin_id == crate::APPLICATION_PLUGIN_ID {
+        state.apps.notify_check_now();
+    }
+    Ok(())
 }
 
 #[tauri::command]

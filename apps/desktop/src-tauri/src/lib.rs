@@ -26,6 +26,7 @@ use crate::services::app_scanner::AppScannerService;
 use crate::services::clipboard::ClipboardService;
 use crate::services::plugin_manager::PluginManager;
 
+pub const APPLICATION_PLUGIN_ID: &str = "builtin.application";
 pub const CLIPBOARD_PLUGIN_ID: &str = "builtin.clipboard";
 pub const MAIN_TRAY_ID: &str = "main-tray";
 #[cfg(target_os = "macos")]
@@ -142,6 +143,9 @@ fn present_launcher_window(app: &AppHandle, target_width: Option<f64>) {
     if !visible {
         position_launcher_window(&win, target_width);
         let _ = win.show();
+        if let Some(state) = app.try_state::<AppState>() {
+            state.apps.notify_check_now();
+        }
     }
     let _ = win.set_focus();
 
@@ -593,14 +597,8 @@ pub fn run() {
             // Start background clipboard watcher
             clipboard.start_watcher(app.handle().clone());
 
-            // Kick off background application scan so cache is always fresh
-            let apps_bg = Arc::clone(&apps);
-            let handle_bg = app.handle().clone();
-            std::thread::spawn(move || {
-                if apps_bg.refresh_index().is_ok() {
-                    let _ = handle_bg.emit("xstarter://apps-updated", ());
-                }
-            });
+            // Start background application index watcher (initial scan + auto-detect newly installed apps)
+            apps.start_watcher(app.handle().clone());
 
             // On macOS, run as a menu-bar accessory launcher (hidden from Dock & Cmd+Tab)
             #[cfg(target_os = "macos")]

@@ -17,7 +17,10 @@ use crate::platform::linux_runtime::{
     remap_absolute_path_in_prefix, remap_desktop_exec_for_prefix, DesktopOrigin,
     HOST_FALLBACK_BIN_DIRS,
 };
-use crate::platform::{make_entry_id, split_shell_args, PlatformAdapter};
+use crate::platform::{
+    file_fingerprint_token, hash_fingerprint_tokens, make_entry_id, split_shell_args,
+    PlatformAdapter,
+};
 
 const TERMINAL_EXEC_PREFIX: &str = "xstarter-terminal:";
 
@@ -455,6 +458,60 @@ impl PlatformAdapter for LinuxAdapter {
             );
         }
         None
+    }
+
+    fn app_sources_fingerprint(&self, custom_dirs: &[PathBuf]) -> String {
+        let mut tokens: Vec<String> = Vec::new();
+        let runtime_prefixes = collect_runtime_prefixes();
+        let app_dirs = collect_application_dirs(&runtime_prefixes);
+
+        for scan_dir in app_dirs {
+            let base_dir = &scan_dir.dir;
+            if !base_dir.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(base_dir)
+                .follow_links(true)
+                .max_depth(3)
+                .into_iter()
+                .flatten()
+            {
+                let path = entry.path();
+                if path.is_file() && path.extension().and_then(OsStr::to_str) == Some("desktop") {
+                    tokens.push(file_fingerprint_token(path));
+                }
+            }
+        }
+
+        for dir in custom_dirs {
+            tokens.push(format!("custom_dir:{}", dir.to_string_lossy()));
+            if !dir.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(dir)
+                .follow_links(true)
+                .max_depth(3)
+                .into_iter()
+                .flatten()
+            {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_known_ext =
+                    matches!(ext.as_str(), "desktop" | "sh" | "bash" | "zsh" | "appimage");
+                if is_known_ext || is_executable_file(path) {
+                    tokens.push(file_fingerprint_token(path));
+                }
+            }
+        }
+
+        hash_fingerprint_tokens(tokens)
     }
 }
 

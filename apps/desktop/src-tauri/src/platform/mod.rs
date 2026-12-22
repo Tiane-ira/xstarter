@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::error::AppError;
 use crate::models::{AppEntry, SystemCommandKind};
@@ -23,6 +24,8 @@ pub trait PlatformAdapter: Send + Sync {
     ) -> Result<(), AppError>;
     fn execute_system_command(&self, cmd: SystemCommandKind) -> Result<(), AppError>;
     fn extract_icon_to_png(&self, target_path: &Path, icon_cache_dir: &Path) -> Option<String>;
+    /// Cheap metadata-only fingerprint of app installation directories and custom scan folders.
+    fn app_sources_fingerprint(&self, custom_dirs: &[PathBuf]) -> String;
 }
 
 pub fn create_platform_adapter() -> Box<dyn PlatformAdapter> {
@@ -134,6 +137,33 @@ pub fn make_entry_id(prefix: &str, unique: &str) -> String {
     hasher.update(unique.to_lowercase().as_bytes());
     let hash = hex::encode(hasher.finalize());
     format!("{prefix}_{}", &hash[..16])
+}
+
+pub fn file_fingerprint_token(path: &Path) -> String {
+    let (mtime_ms, len) = std::fs::metadata(path)
+        .ok()
+        .map(|m| {
+            let ms = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            (ms, m.len())
+        })
+        .unwrap_or((0, 0));
+    format!("{}|{mtime_ms}|{len}", path.to_string_lossy())
+}
+
+pub fn hash_fingerprint_tokens(mut tokens: Vec<String>) -> String {
+    use sha2::{Digest, Sha256};
+    tokens.sort_unstable();
+    let mut hasher = Sha256::new();
+    for token in tokens {
+        hasher.update(token.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
 }
 
 #[cfg(test)]

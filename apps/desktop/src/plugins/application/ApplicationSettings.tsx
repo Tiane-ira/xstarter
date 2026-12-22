@@ -26,6 +26,23 @@ export function ApplicationSettings({
 
   useEffect(() => {
     void loadApps();
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void ipc
+      .listenEvent('xstarter://apps-updated', () => {
+        if (active) void loadApps();
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   }, [loadApps]);
 
   const customDirs: string[] = Array.isArray(pluginState.config.customDirs)
@@ -90,7 +107,9 @@ export function ApplicationSettings({
           <div className="group-row-info">
             <div className="setting-label">{isZh ? '应用索引' : 'App Index'}</div>
             <div className="setting-desc tabular-nums">
-              {isZh ? `已索引 ${apps.length} 项` : `${apps.length} items indexed`}
+              {isZh
+                ? `已索引 ${apps.length} 项 · 自动刷新`
+                : `${apps.length} items indexed · Auto-refresh`}
             </div>
           </div>
           <button

@@ -17,7 +17,10 @@ use walkdir::WalkDir;
 
 use crate::error::AppError;
 use crate::models::{AppEntry, SystemCommandKind};
-use crate::platform::{make_entry_id, split_shell_args, PlatformAdapter};
+use crate::platform::{
+    file_fingerprint_token, hash_fingerprint_tokens, make_entry_id, split_shell_args,
+    PlatformAdapter,
+};
 
 pub struct MacOsAdapter;
 
@@ -50,17 +53,8 @@ impl PlatformAdapter for MacOsAdapter {
         let mut seen_paths: HashSet<String> = HashSet::new();
         let mut seen_names: HashSet<String> = HashSet::new();
 
-        let mut dirs = vec![
-            PathBuf::from("/Applications"),
-            PathBuf::from("/System/Applications"),
-            PathBuf::from("/System/Library/CoreServices/Applications"),
-        ];
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(&home).join("Applications"));
-        }
-
         // Scan standard application directories (pruning recursion inside `.app` bundles)
-        for dir in dirs {
+        for dir in system_app_dirs() {
             if !dir.exists() {
                 continue;
             }
@@ -335,6 +329,84 @@ impl PlatformAdapter for MacOsAdapter {
 
         None
     }
+
+    fn app_sources_fingerprint(&self, custom_dirs: &[PathBuf]) -> String {
+        let mut tokens: Vec<String> = Vec::new();
+
+        for dir in system_app_dirs() {
+            if !dir.exists() {
+                continue;
+            }
+            let mut it = WalkDir::new(&dir).max_depth(3).into_iter();
+            while let Some(entry_res) = it.next() {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let path = entry.path();
+                if path.extension().and_then(OsStr::to_str) == Some("app") {
+                    tokens.push(app_bundle_fingerprint_token(path));
+                    it.skip_current_dir();
+                }
+            }
+        }
+
+        for dir in custom_dirs {
+            tokens.push(format!("custom_dir:{}", dir.to_string_lossy()));
+            if !dir.exists() {
+                continue;
+            }
+            let mut it = WalkDir::new(dir).max_depth(3).into_iter();
+            while let Some(entry_res) = it.next() {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let path = entry.path();
+                let ext = path
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext == "app" {
+                    tokens.push(app_bundle_fingerprint_token(path));
+                    it.skip_current_dir();
+                    continue;
+                }
+                if !path.is_file() {
+                    continue;
+                }
+                let is_script = matches!(ext.as_str(), "sh" | "zsh" | "command" | "scpt");
+                let is_executable = std::fs::metadata(path)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false);
+                if is_script || is_executable {
+                    tokens.push(file_fingerprint_token(path));
+                }
+            }
+        }
+
+        hash_fingerprint_tokens(tokens)
+    }
+}
+
+fn system_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Library/CoreServices/Applications"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join("Applications"));
+    }
+    dirs
+}
+
+fn app_bundle_fingerprint_token(app_path: &Path) -> String {
+    let plist_path = app_path.join("Contents/Info.plist");
+    format!(
+        "{}||{}",
+        file_fingerprint_token(app_path),
+        file_fingerprint_token(&plist_path)
+    )
 }
 
 fn build_app_bundle_entry(

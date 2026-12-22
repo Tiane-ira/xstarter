@@ -34,7 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO
 
 use crate::error::AppError;
 use crate::models::{AppEntry, SystemCommandKind};
-use crate::platform::{make_entry_id, PlatformAdapter};
+use crate::platform::{
+    file_fingerprint_token, hash_fingerprint_tokens, make_entry_id, PlatformAdapter,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ICON_SIZE_PX: i32 = 64;
@@ -87,15 +89,7 @@ impl PlatformAdapter for WindowsAdapter {
         let mut seen_names: HashSet<String> = HashSet::new();
 
         // 1. Scan Start Menu .lnk shortcuts (ProgramData + Roaming AppData)
-        let mut start_dirs: Vec<PathBuf> = Vec::new();
-        if let Ok(pd) = std::env::var("ProgramData") {
-            start_dirs.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
-        }
-        if let Ok(ad) = std::env::var("APPDATA") {
-            start_dirs.push(PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu\\Programs"));
-        }
-
-        for dir in start_dirs {
+        for dir in start_menu_dirs() {
             if !dir.exists() {
                 continue;
             }
@@ -370,6 +364,78 @@ impl PlatformAdapter for WindowsAdapter {
             }
         }
     }
+
+    fn app_sources_fingerprint(&self, custom_dirs: &[PathBuf]) -> String {
+        let mut tokens: Vec<String> = Vec::new();
+
+        for dir in start_menu_dirs() {
+            if !dir.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(&dir).max_depth(5).into_iter().flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext == "lnk" || ext == "url" {
+                    tokens.push(file_fingerprint_token(path));
+                }
+            }
+        }
+
+        // Track immediate package/alias names only (not mtime) so Store/MSIX installs trigger
+        // immediately while runtime writes inside app package folders do not cause false positives.
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data);
+            for (tag, rel) in [("pkg", "Packages"), ("wapp", "Microsoft\\WindowsApps")] {
+                if let Ok(read_dir) = std::fs::read_dir(base.join(rel)) {
+                    for entry in read_dir.flatten() {
+                        tokens.push(format!("{tag}:{}", entry.file_name().to_string_lossy()));
+                    }
+                }
+            }
+        }
+
+        let allowed_exts = ["exe", "lnk", "bat", "cmd", "ps1"];
+        for dir in custom_dirs {
+            tokens.push(format!("custom_dir:{}", dir.to_string_lossy()));
+            if !dir.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(dir).max_depth(3).into_iter().flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if allowed_exts.contains(&ext.as_str()) {
+                    tokens.push(file_fingerprint_token(path));
+                }
+            }
+        }
+
+        hash_fingerprint_tokens(tokens)
+    }
+}
+
+fn start_menu_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        dirs.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        dirs.push(PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    dirs
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -795,5 +861,32 @@ mod tests {
             assert!(uwp_with_icon > 0, "expected UWP apps to have extracted icons");
         }
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn app_sources_fingerprint_tracks_custom_dir_install_and_removal() {
+        let adapter = WindowsAdapter;
+        let dir = std::env::temp_dir().join(format!(
+            "xstarter_fp_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let custom = vec![dir.clone()];
+        let fp_before = adapter.app_sources_fingerprint(&custom);
+
+        let fake_app = dir.join("NewTool.exe");
+        std::fs::write(&fake_app, b"MZ").expect("write fake app");
+        let fp_after_add = adapter.app_sources_fingerprint(&custom);
+        assert_ne!(fp_before, fp_after_add, "expected fingerprint to change after adding exe");
+
+        std::fs::remove_file(&fake_app).expect("remove fake app");
+        let fp_after_remove = adapter.app_sources_fingerprint(&custom);
+        assert_eq!(
+            fp_before, fp_after_remove,
+            "expected fingerprint to match original after removing exe"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
