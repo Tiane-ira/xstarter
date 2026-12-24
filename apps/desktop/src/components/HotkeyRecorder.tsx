@@ -3,6 +3,21 @@ import { Keyboard, RotateCcw, X } from 'lucide-react';
 import { t, type Language } from '../core/i18n';
 import { formatShortcutForDisplay } from '../core/platform';
 
+const MODIFIER_KEYS = new Set(['Control', 'Alt', 'AltGraph', 'Shift', 'Meta', 'OS', 'Dead']);
+const MODIFIER_CODES = new Set([
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+  'ShiftLeft',
+  'ShiftRight',
+  'MetaLeft',
+  'MetaRight',
+  'OSLeft',
+  'OSRight',
+]);
+const FUNCTION_KEY_RE = /^F([1-9]|1\d|2[0-4])$/;
+
 const PHYSICAL_CODE_MAP: Record<string, string> = {
   Backquote: 'Backquote',
   Minus: 'Minus',
@@ -15,25 +30,48 @@ const PHYSICAL_CODE_MAP: Record<string, string> = {
   Comma: 'Comma',
   Period: 'Period',
   Slash: 'Slash',
+  Numpad0: 'Numpad0',
+  Numpad1: 'Numpad1',
+  Numpad2: 'Numpad2',
+  Numpad3: 'Numpad3',
+  Numpad4: 'Numpad4',
+  Numpad5: 'Numpad5',
+  Numpad6: 'Numpad6',
+  Numpad7: 'Numpad7',
+  Numpad8: 'Numpad8',
+  Numpad9: 'Numpad9',
+  NumpadAdd: 'NumpadAdd',
+  NumpadSubtract: 'NumpadSubtract',
+  NumpadMultiply: 'NumpadMultiply',
+  NumpadDivide: 'NumpadDivide',
+  NumpadDecimal: 'NumpadDecimal',
+  NumpadEnter: 'NumpadEnter',
 };
 
+function isModifierOnlyKey(e: KeyboardEvent): boolean {
+  return MODIFIER_KEYS.has(e.key) || MODIFIER_CODES.has(e.code);
+}
+
 export function keyEventToShortcut(e: KeyboardEvent): string | null {
+  if (isModifierOnlyKey(e)) return null;
+
   const mods: string[] = [];
   if (e.ctrlKey) mods.push('Ctrl');
   if (e.altKey) mods.push('Alt');
   if (e.shiftKey) mods.push('Shift');
   if (e.metaKey) mods.push('Super');
 
-  const ignored = new Set(['Control', 'Alt', 'AltGraph', 'Shift', 'Meta', 'OS', 'Dead']);
-  if (ignored.has(e.key)) return null;
-  if (mods.length === 0) return null;
-
   let key = e.key;
   if (e.code === 'Space' || key === ' ') key = 'Space';
+  else if (FUNCTION_KEY_RE.test(e.code)) key = e.code;
+  else if (FUNCTION_KEY_RE.test(key)) key = key;
   else if (e.code.startsWith('Key')) key = e.code.slice(3);
   else if (e.code.startsWith('Digit')) key = e.code.slice(5);
   else if (e.code in PHYSICAL_CODE_MAP) key = PHYSICAL_CODE_MAP[e.code];
+  else if (key === 'Process' || key === 'Unidentified' || !key) return null;
   else if (key.length === 1) key = key.toUpperCase();
+
+  if (mods.length === 0 && !FUNCTION_KEY_RE.test(key)) return null;
 
   return [...mods, key].join('+');
 }
@@ -77,17 +115,26 @@ export function HotkeyRecorder({
       e.preventDefault();
       e.stopPropagation();
       if (e.key === 'Escape') {
+        onError?.(null);
         setRecording(false);
         return;
       }
+      if (isModifierOnlyKey(e)) return;
       const combo = keyEventToShortcut(e);
-      if (!combo) return;
+      if (!combo) {
+        onError?.(
+          isZh
+            ? '普通按键需搭配 Ctrl / Alt / Shift 等修饰键，或直接使用 F1–F24'
+            : 'Combine regular keys with Ctrl/Alt/Shift, or use F1–F24 directly',
+        );
+        return;
+      }
       setRecording(false);
       commit(combo);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recording, disabled, onChange, onError]);
+  }, [recording, disabled, isZh, onChange, onError]);
 
   return (
     <div className="hotkey-control">

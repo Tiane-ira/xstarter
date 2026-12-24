@@ -96,6 +96,7 @@ export function ClipboardView({
       if (confirmReq || e.isComposing || e.keyCode === 229) return;
       if (showSettings) {
         if (e.key === 'Escape') {
+          if (document.querySelector('.hotkey-trigger.is-recording')) return;
           e.preventDefault();
           e.stopPropagation();
           setShowSettings(false);

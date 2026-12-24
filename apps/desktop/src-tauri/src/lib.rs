@@ -835,5 +835,11 @@ mod tests {
                 "expected {combo} to parse as valid Shortcut"
             );
         }
+        for combo in ["F1", "F2", "F12", "Ctrl+F2", "Ctrl+NumpadAdd"] {
+            assert!(
+                combo.parse::<Shortcut>().is_ok(),
+                "expected {combo} to parse as valid Shortcut"
+            );
+        }
     }
 }
