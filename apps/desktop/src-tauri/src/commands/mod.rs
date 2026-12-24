@@ -249,9 +249,7 @@ pub fn import_plugin_dir(
     dir_path: String,
 ) -> Result<InstalledExternalPlugin, AppError> {
     let installed = state.plugins.import_from_dir(Path::new(&dir_path))?;
-    state
-        .db
-        .set_plugin_enabled(&installed.manifest.id, true, "external")?;
+    ensure_external_plugin_state_exists(&state, &installed.manifest.id)?;
     Ok(installed)
 }
 
@@ -261,10 +259,105 @@ pub fn import_plugin_archive(
     archive_path: String,
 ) -> Result<InstalledExternalPlugin, AppError> {
     let installed = state.plugins.import_from_archive(Path::new(&archive_path))?;
-    state
-        .db
-        .set_plugin_enabled(&installed.manifest.id, true, "external")?;
+    ensure_external_plugin_state_exists(&state, &installed.manifest.id)?;
     Ok(installed)
+}
+
+#[tauri::command]
+pub async fn install_remote_plugin(
+    state: State<'_, AppState>,
+    download_url: String,
+    expected_sha256: Option<String>,
+    fallback_urls: Option<Vec<String>>,
+) -> Result<InstalledExternalPlugin, AppError> {
+    let mut urls = Vec::new();
+    let primary = download_url.trim().to_string();
+    if primary.starts_with("https://") || primary.starts_with("http://") {
+        urls.push(primary);
+    }
+    if let Some(extras) = fallback_urls {
+        for u in extras {
+            let trimmed = u.trim().to_string();
+            if (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && !urls.contains(&trimmed) {
+                urls.push(trimmed);
+            }
+        }
+    }
+    if urls.is_empty() {
+        return Err(AppError::Network("No valid http/https download URL provided".to_string()));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(format!("xstarter/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| AppError::Network(e.to_string()))?;
+
+    let mut downloaded: Option<Vec<u8>> = None;
+    let mut last_err = String::new();
+    for url in &urls {
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(b) => {
+                    downloaded = Some(b.to_vec());
+                    break;
+                }
+                Err(e) => last_err = format!("{url}: {e}"),
+            },
+            Ok(resp) => {
+                last_err = format!("{url}: HTTP {}", resp.status());
+            }
+            Err(e) => {
+                last_err = format!("{url}: {e}");
+            }
+        }
+    }
+
+    let bytes = downloaded.ok_or_else(|| {
+        AppError::Network(format!("Failed to download plugin package ({last_err})"))
+    })?;
+
+    let plugins = std::sync::Arc::clone(&state.plugins);
+    let installed = tauri::async_runtime::spawn_blocking(move || {
+        plugins.install_from_archive_bytes(&bytes, expected_sha256.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    ensure_external_plugin_state_exists(&state, &installed.manifest.id)?;
+    Ok(installed)
+}
+
+#[tauri::command]
+pub fn mount_dev_plugin(
+    state: State<'_, AppState>,
+    dir_path: String,
+    dev_url: Option<String>,
+) -> Result<InstalledExternalPlugin, AppError> {
+    let installed = state.plugins.mount_dev_dir(Path::new(&dir_path), dev_url)?;
+    ensure_external_plugin_state_exists(&state, &installed.manifest.id)?;
+    Ok(installed)
+}
+
+#[tauri::command]
+pub fn unmount_dev_plugin(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> Result<(), AppError> {
+    state.plugins.unmount_dev_plugin(&plugin_id)?;
+    Ok(())
+}
+
+fn ensure_external_plugin_state_exists(state: &AppState, plugin_id: &str) -> Result<(), AppError> {
+    let existing = state
+        .db
+        .get_all_plugin_states()?
+        .into_iter()
+        .any(|s| s.plugin_id == plugin_id);
+    if !existing {
+        state.db.set_plugin_enabled(plugin_id, true, "external")?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

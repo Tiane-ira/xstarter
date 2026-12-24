@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createPluginClient, isPluginSupportedOnPlatform } from './client.js';
+import {
+  compareSemver,
+  createPluginClient,
+  isHostVersionCompatible,
+  isPluginSupportedOnPlatform,
+} from './client.js';
 import type { BridgeRequestMessage } from './types.js';
 
 describe('createPluginClient', () => {
@@ -89,5 +94,22 @@ describe('isPluginSupportedOnPlatform', () => {
     expect(isPluginSupportedOnPlatform({ platforms: ['macos', 'linux'] }, 'windows')).toBe(false);
     expect(isPluginSupportedOnPlatform({ platforms: ['windows'] }, 'win32')).toBe(true);
     expect(isPluginSupportedOnPlatform({ platforms: ['windows'] }, 'linux')).toBe(false);
+  });
+});
+
+describe('compareSemver & isHostVersionCompatible', () => {
+  it('compares SemVer versions accurately', () => {
+    expect(compareSemver('1.0.0', '1.0.0')).toBe(0);
+    expect(compareSemver('v1.2.0', '1.1.9')).toBeGreaterThan(0);
+    expect(compareSemver('0.2.0-beta.1', '0.2.0')).toBeLessThan(0);
+    expect(compareSemver('0.2.0-beta.2', '0.2.0-beta.1')).toBeGreaterThan(0);
+  });
+
+  it('checks minHostVersion compatibility', () => {
+    expect(isHostVersionCompatible(undefined, '0.1.0')).toBe(true);
+    expect(isHostVersionCompatible('', '0.1.0')).toBe(true);
+    expect(isHostVersionCompatible('0.1.0', '0.1.0')).toBe(true);
+    expect(isHostVersionCompatible('0.1.0', '0.2.0')).toBe(true);
+    expect(isHostVersionCompatible('0.2.0', '0.1.9')).toBe(false);
   });
 });

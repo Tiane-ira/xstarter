@@ -1,0 +1,65 @@
+name: Release Plugin SDK Lib
+
+on:
+  push:
+    tags:
+      - 'sdk-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-sdk-lib:
+    name: Build, Test & Package @xstarter/plugin-sdk (.tgz)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/sdk-v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#sdk-v}"
+          PKG_VER="$(node -p "require('./packages/plugin-sdk/package.json').version")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "::error::Tag version ($TAG_VER) does not match packages/plugin-sdk/package.json ($PKG_VER)"
+            exit 1
+          fi
+
+      - name: Typecheck, test, build, and pack SDK lib tarball
+        run: pnpm pack:sdk
+
+      - name: Upload SDK lib tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xstarter-plugin-sdk-lib
+          path: dist-sdk/*.tgz
+          retention-days: 30
+
+      - name: Publish GitHub Release with SDK .tgz lib
+        if: startsWith(github.ref, 'refs/tags/sdk-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TGZ="$(ls dist-sdk/*.tgz | head -n 1)"
+          gh release create "$TAG" "$TGZ" \
+            --repo "${{ github.repository }}" \
+            --title "@xstarter/plugin-sdk ${TAG}" \
+            --notes "Prebuilt \`@xstarter/plugin-sdk\` lib package (\`.tgz\`). In \`xstarter-plugin\`, sync with \`pnpm sync:sdk --from-url <asset-url>\`."

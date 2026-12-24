@@ -80,6 +80,9 @@ export interface UnifiedPluginRecord {
   manifest: PluginManifest;
   state: PluginStateRecord;
   supportedOnCurrentPlatform: boolean;
+  hostVersionCompatible?: boolean;
+  isDev?: boolean;
+  devUrl?: string | null;
   iconUrl?: string | null;
   builtin?: BuiltinPluginDefinition;
 }

@@ -37,9 +37,8 @@ pnpm build
 pnpm test
 ```
 
-## 安装外部示例插件
+## 外置插件与在线插件市场
 
-1. 运行 `pnpm build:example` 生成 `examples/json-formatter/dist/json-formatter.xplugin`。
-2. 在启动器中输入 `settings` 或 `设置` 打开 **设置与插件管理 → 插件管理**。
-3. 点击 **导入 .xplugin / .zip**（或直接 **导入本地目录** 选择 `examples/json-formatter/plugin`）。
-4. 回到主搜索框输入 `json`，或直接粘贴一段 JSON（如 `{"name":"xstarter"}`）即可自动正则触发「JSON 格式化」插件。
+- **内置插件**（应用启动、计算器、剪贴板、系统命令、网页搜索）随 `xstarter` 主程序一起打包发布。
+- **官方外置插件**已迁移至独立仓库 [Tiane-ira/xstarter-plugin](https://github.com/Tiane-ira/xstarter-plugin) 开发与自动发版（如 `JSON 格式化`）。
+- 在 `xstarter` 中打开 **设置 → 插件 → 插件商店** 即可一键在线安装与更新官方外置插件（内置 SHA-256 校验与 `minHostVersion` 兼容检查）；如需本地联调，可在 **设置 → 常规** 开启 **开发者模式** 并热挂载插件构建目录。

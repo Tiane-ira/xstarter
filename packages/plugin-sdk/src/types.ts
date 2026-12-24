@@ -40,9 +40,17 @@ export interface PluginManifest {
   name: string;
   version: string;
   apiVersion: string;
+  /** Optional minimum xstarter host version (SemVer) required by this plugin. */
+  minHostVersion?: string | null;
   description: string;
   author: string;
   icon?: string | null;
+  /** Optional marketplace categories (e.g. "developer", "productivity"). */
+  categories?: string[];
+  /** Optional search tags for marketplace discovery. */
+  tags?: string[];
+  /** Optional plugin documentation or repository homepage URL. */
+  homepage?: string | null;
   /** Supported host OSes. Omitted or empty means all platforms are supported. */
   platforms?: PluginPlatform[];
   modes: PluginMode[];
@@ -50,6 +58,36 @@ export interface PluginManifest {
   triggers: PluginTrigger[];
   permissions: PluginPermission[] | string[];
   settingsSchema: PluginSettingSchema[];
+}
+
+export interface PluginRegistryEntry {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  author: string;
+  version: string;
+  apiVersion: string;
+  minHostVersion?: string | null;
+  platforms?: PluginPlatform[];
+  modes: PluginMode[];
+  permissions: PluginPermission[] | string[];
+  categories?: string[];
+  tags?: string[];
+  homepage?: string | null;
+  iconUrl?: string | null;
+  downloadUrl: string;
+  sha256: string;
+  size: number;
+  publishedAt: string;
+  changelog?: string;
+}
+
+export interface PluginRegistryIndex {
+  schemaVersion: 1;
+  generatedAt: string;
+  repository: string;
+  plugins: PluginRegistryEntry[];
 }
 
 export interface InlineResultItem {

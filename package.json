@@ -8,6 +8,7 @@
     "build": "pnpm --filter @xstarter/plugin-sdk build && pnpm --filter @xstarter/desktop build",
     "build:tauri": "pnpm --filter @xstarter/plugin-sdk build && pnpm --filter @xstarter/desktop tauri build",
     "build:sdk": "pnpm --filter @xstarter/plugin-sdk build",
+    "pack:sdk": "pnpm --filter @xstarter/plugin-sdk pack:lib",
     "build:example": "pnpm --filter @xstarter/example-json-formatter build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"

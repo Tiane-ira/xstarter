@@ -17,6 +17,8 @@ export interface AppSettings {
   themePreset: ThemePresetId;
   language: 'zh-CN' | 'en-US';
   registryUrls: string[];
+  developerMode: boolean;
+  downloadMirrorPrefix: string;
 }
 
 export interface AppInfo {
@@ -38,6 +40,9 @@ export interface InstalledExternalPlugin {
   installDir: string;
   iconUrl?: string | null;
   supportedOnCurrentPlatform: boolean;
+  hostVersionCompatible: boolean;
+  isDev: boolean;
+  devUrl?: string | null;
 }
 
 export interface PluginStateRecord {
@@ -103,6 +108,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   themePreset: DEFAULT_THEME_PRESET,
   language: 'zh-CN',
   registryUrls: [],
+  developerMode: false,
+  downloadMirrorPrefix: '',
 };
 
 export const ipc = {
@@ -200,6 +207,30 @@ export const ipc = {
 
   async importPluginArchive(archivePath: string): Promise<InstalledExternalPlugin> {
     return invoke<InstalledExternalPlugin>('import_plugin_archive', { archivePath });
+  },
+
+  async installRemotePlugin(
+    downloadUrl: string,
+    expectedSha256?: string | null,
+    fallbackUrls?: string[],
+  ): Promise<InstalledExternalPlugin> {
+    return invoke<InstalledExternalPlugin>('install_remote_plugin', {
+      downloadUrl,
+      expectedSha256: expectedSha256 ?? null,
+      fallbackUrls: fallbackUrls ?? null,
+    });
+  },
+
+  async mountDevPlugin(dirPath: string, devUrl?: string | null): Promise<InstalledExternalPlugin> {
+    return invoke<InstalledExternalPlugin>('mount_dev_plugin', {
+      dirPath,
+      devUrl: devUrl ?? null,
+    });
+  },
+
+  async unmountDevPlugin(pluginId: string): Promise<void> {
+    if (!isTauriEnv()) return;
+    await invoke('unmount_dev_plugin', { pluginId });
   },
 
   async uninstallExternalPlugin(pluginId: string): Promise<void> {

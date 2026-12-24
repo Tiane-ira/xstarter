@@ -287,8 +287,11 @@ export function App() {
 
     const externalRecords: UnifiedPluginRecord[] = externalPlugins.map((ext) => {
       const saved = stateMap.get(ext.manifest.id);
+      const hostCompatible = ext.hostVersionCompatible ?? true;
       const supported =
-        ext.supportedOnCurrentPlatform && isPluginSupportedOnPlatform(ext.manifest, currentOs);
+        ext.supportedOnCurrentPlatform &&
+        hostCompatible &&
+        isPluginSupportedOnPlatform(ext.manifest, currentOs);
       const state: PluginStateRecord = saved
         ? { ...saved, enabled: supported && saved.enabled }
         : {
@@ -305,6 +308,9 @@ export function App() {
         manifest: ext.manifest,
         state,
         supportedOnCurrentPlatform: supported,
+        hostVersionCompatible: hostCompatible,
+        isDev: ext.isDev ?? false,
+        devUrl: ext.devUrl ?? null,
         iconUrl: ext.iconUrl,
       };
     });
@@ -840,6 +846,8 @@ export function App() {
           ) : (
             <PluginSandboxFrame
               manifest={activePlugin.manifest}
+              devUrl={activePlugin.devUrl}
+              developerMode={settings.developerMode}
               initialQuery={activeView.initialQuery}
               triggerId={activeView.triggerId}
               liveQuery={query}

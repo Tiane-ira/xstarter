@@ -4,6 +4,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
@@ -11,6 +13,16 @@ use crate::error::AppError;
 use crate::models::{InstalledExternalPlugin, PluginManifest};
 
 pub const VALID_PLATFORMS: &[&str] = &["windows", "macos", "linux"];
+const DEV_MOUNTS_FILE: &str = ".dev-mounts.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevPluginMount {
+    pub plugin_id: String,
+    pub dir_path: String,
+    #[serde(default)]
+    pub dev_url: Option<String>,
+}
 
 pub fn current_platform() -> &'static str {
     match std::env::consts::OS {
@@ -19,6 +31,10 @@ pub fn current_platform() -> &'static str {
         "linux" => "linux",
         other => other,
     }
+}
+
+pub fn current_host_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }
 
 pub fn normalize_platform(raw: &str) -> Option<&'static str> {
@@ -43,6 +59,69 @@ pub fn is_manifest_supported_on(platforms: &[String], target_os: &str) -> bool {
         .any(|p| p == target)
 }
 
+/// Compares two SemVer strings (strips optional leading 'v' and build metadata).
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parse(v: &str) -> ([u64; 3], String) {
+        let clean = v
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split('+')
+            .next()
+            .unwrap_or("");
+        let (core, pre) = match clean.split_once('-') {
+            Some((c, p)) => (c, p.to_string()),
+            None => (clean, String::new()),
+        };
+        let mut nums = [0u64; 3];
+        for (idx, part) in core.split('.').take(3).enumerate() {
+            nums[idx] = part.parse::<u64>().unwrap_or(0);
+        }
+        (nums, pre)
+    }
+
+    let (a_nums, a_pre) = parse(a);
+    let (b_nums, b_pre) = parse(b);
+    let core_cmp = a_nums.cmp(&b_nums);
+    if core_cmp != std::cmp::Ordering::Equal {
+        return core_cmp;
+    }
+    match (a_pre.is_empty(), b_pre.is_empty()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a_pre.cmp(&b_pre),
+    }
+}
+
+pub fn is_host_version_compatible(min_host_version: Option<&str>, current_version: &str) -> bool {
+    let Some(min_raw) = min_host_version else {
+        return true;
+    };
+    let min = min_raw.trim();
+    if min.is_empty() {
+        return true;
+    }
+    compare_semver(current_version, min) != std::cmp::Ordering::Less
+}
+
+pub fn validate_dev_url(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidManifest("Dev URL cannot be empty".to_string()));
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| AppError::InvalidManifest("Dev URL must start with http://localhost or http://127.0.0.1".to_string()))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    if host != "localhost" && host != "127.0.0.1" {
+        return Err(AppError::InvalidManifest(
+            "Dev URL is restricted to localhost or 127.0.0.1 for security".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub struct PluginManager {
     plugins_dir: PathBuf,
     cache: RwLock<HashMap<String, InstalledExternalPlugin>>,
@@ -57,6 +136,53 @@ impl PluginManager {
         };
         let _ = mgr.reload();
         mgr
+    }
+
+    fn dev_mounts_path(&self) -> PathBuf {
+        self.plugins_dir.join(DEV_MOUNTS_FILE)
+    }
+
+    fn read_dev_mounts(&self) -> Vec<DevPluginMount> {
+        let path = self.dev_mounts_path();
+        if !path.is_file() {
+            return vec![];
+        }
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<DevPluginMount>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_dev_mounts(&self, mounts: &[DevPluginMount]) -> Result<(), AppError> {
+        std::fs::create_dir_all(&self.plugins_dir)?;
+        let raw = serde_json::to_string_pretty(mounts)?;
+        std::fs::write(self.dev_mounts_path(), raw)?;
+        Ok(())
+    }
+
+    fn build_installed_record(
+        manifest: PluginManifest,
+        install_dir: &Path,
+        is_dev: bool,
+        dev_url: Option<String>,
+    ) -> InstalledExternalPlugin {
+        let icon_url = manifest
+            .icon
+            .as_ref()
+            .map(|ic| format!("xplugin://{}/{}", manifest.id, ic.trim_start_matches('/')));
+        let supported_on_current_platform =
+            is_manifest_supported_on(&manifest.platforms, current_platform());
+        let host_version_compatible =
+            is_host_version_compatible(manifest.min_host_version.as_deref(), current_host_version());
+        InstalledExternalPlugin {
+            install_dir: install_dir.to_string_lossy().to_string(),
+            icon_url,
+            supported_on_current_platform,
+            host_version_compatible,
+            is_dev,
+            dev_url,
+            manifest,
+        }
     }
 
     pub fn reload(&self) -> Result<Vec<InstalledExternalPlugin>, AppError> {
@@ -77,19 +203,24 @@ impl PluginManager {
                 continue;
             }
             if let Ok(manifest) = load_and_validate_manifest(&manifest_path) {
-                let icon_url = manifest
-                    .icon
-                    .as_ref()
-                    .map(|ic| format!("xplugin://{}/{}", manifest.id, ic.trim_start_matches('/')));
-                let supported_on_current_platform =
-                    is_manifest_supported_on(&manifest.platforms, current_platform());
-                let installed = InstalledExternalPlugin {
-                    install_dir: path.to_string_lossy().to_string(),
-                    icon_url,
-                    supported_on_current_platform,
-                    manifest: manifest.clone(),
-                };
-                map.insert(manifest.id.clone(), installed);
+                let id = manifest.id.clone();
+                map.insert(id, Self::build_installed_record(manifest, &path, false, None));
+            }
+        }
+
+        // Overlay developer-mounted plugin directories (take precedence over installed copy)
+        for mount in self.read_dev_mounts() {
+            let dir = PathBuf::from(&mount.dir_path);
+            let manifest_path = dir.join("manifest.json");
+            if !dir.is_dir() || !manifest_path.is_file() {
+                continue;
+            }
+            if let Ok(manifest) = load_and_validate_manifest(&manifest_path) {
+                let id = manifest.id.clone();
+                map.insert(
+                    id,
+                    Self::build_installed_record(manifest, &dir, true, mount.dev_url.clone()),
+                );
             }
         }
 
@@ -122,6 +253,7 @@ impl PluginManager {
             .and_then(|g| {
                 g.get(plugin_id).map(|p| {
                     p.supported_on_current_platform
+                        && p.host_version_compatible
                         && p.manifest.permissions.iter().any(|perm| perm == permission)
                 })
             })
@@ -142,6 +274,17 @@ impl PluginManager {
                     plugin_id: plugin_id.to_string(),
                     current: current_platform().to_string(),
                     supported: plugin.manifest.platforms.join(", "),
+                });
+            }
+            if !plugin.host_version_compatible {
+                return Err(AppError::HostVersionTooOld {
+                    plugin_id: plugin_id.to_string(),
+                    required: plugin
+                        .manifest
+                        .min_host_version
+                        .clone()
+                        .unwrap_or_default(),
+                    current: current_host_version().to_string(),
                 });
             }
         }
@@ -171,13 +314,7 @@ impl PluginManager {
             .map_err(|e| AppError::InvalidManifest(format!("Worker script is not valid UTF-8: {e}")))
     }
 
-    pub fn import_from_dir(&self, source_dir: &Path) -> Result<InstalledExternalPlugin, AppError> {
-        if !source_dir.is_dir() {
-            return Err(AppError::InvalidManifest("Selected path is not a directory".to_string()));
-        }
-        let manifest_path = source_dir.join("manifest.json");
-        let manifest = load_and_validate_manifest(&manifest_path)?;
-
+    fn check_manifest_compatibility(manifest: &PluginManifest) -> Result<(), AppError> {
         if !is_manifest_supported_on(&manifest.platforms, current_platform()) {
             return Err(AppError::UnsupportedPlatform {
                 plugin_id: manifest.id.clone(),
@@ -185,6 +322,23 @@ impl PluginManager {
                 supported: manifest.platforms.join(", "),
             });
         }
+        if !is_host_version_compatible(manifest.min_host_version.as_deref(), current_host_version()) {
+            return Err(AppError::HostVersionTooOld {
+                plugin_id: manifest.id.clone(),
+                required: manifest.min_host_version.clone().unwrap_or_default(),
+                current: current_host_version().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn import_from_dir(&self, source_dir: &Path) -> Result<InstalledExternalPlugin, AppError> {
+        if !source_dir.is_dir() {
+            return Err(AppError::InvalidManifest("Selected path is not a directory".to_string()));
+        }
+        let manifest_path = source_dir.join("manifest.json");
+        let manifest = load_and_validate_manifest(&manifest_path)?;
+        Self::check_manifest_compatibility(&manifest)?;
 
         let dest_dir = self.plugins_dir.join(&manifest.id);
         if dest_dir.exists() {
@@ -198,6 +352,77 @@ impl PluginManager {
             .ok()
             .and_then(|g| g.get(&manifest.id).cloned())
             .ok_or_else(|| AppError::Internal("Failed to load installed plugin".to_string()))
+    }
+
+    pub fn mount_dev_dir(
+        &self,
+        source_dir: &Path,
+        dev_url: Option<String>,
+    ) -> Result<InstalledExternalPlugin, AppError> {
+        if !source_dir.is_dir() {
+            return Err(AppError::InvalidManifest("Selected path is not a directory".to_string()));
+        }
+        let canonical = source_dir.canonicalize()?;
+        let manifest_path = canonical.join("manifest.json");
+        let manifest = load_and_validate_manifest(&manifest_path)?;
+        Self::check_manifest_compatibility(&manifest)?;
+
+        let validated_url = match dev_url {
+            Some(ref u) if !u.trim().is_empty() => Some(validate_dev_url(u)?),
+            _ => None,
+        };
+
+        let mut mounts = self.read_dev_mounts();
+        mounts.retain(|m| m.plugin_id != manifest.id);
+        mounts.push(DevPluginMount {
+            plugin_id: manifest.id.clone(),
+            dir_path: canonical.to_string_lossy().to_string(),
+            dev_url: validated_url,
+        });
+        self.write_dev_mounts(&mounts)?;
+        self.reload()?;
+
+        self.cache
+            .read()
+            .ok()
+            .and_then(|g| g.get(&manifest.id).cloned())
+            .ok_or_else(|| AppError::Internal("Failed to load mounted dev plugin".to_string()))
+    }
+
+    pub fn unmount_dev_plugin(&self, plugin_id: &str) -> Result<(), AppError> {
+        validate_plugin_id(plugin_id)?;
+        let mut mounts = self.read_dev_mounts();
+        mounts.retain(|m| m.plugin_id != plugin_id);
+        self.write_dev_mounts(&mounts)?;
+        self.reload()?;
+        Ok(())
+    }
+
+    pub fn install_from_archive_bytes(
+        &self,
+        bytes: &[u8],
+        expected_sha256: Option<&str>,
+    ) -> Result<InstalledExternalPlugin, AppError> {
+        if let Some(expected_raw) = expected_sha256 {
+            let expected = expected_raw.trim().to_ascii_lowercase();
+            if !expected.is_empty() {
+                let mut hasher = Sha256::new();
+                hasher.update(bytes);
+                let actual = hex::encode(hasher.finalize());
+                if actual != expected {
+                    return Err(AppError::ChecksumMismatch { expected, actual });
+                }
+            }
+        }
+
+        std::fs::create_dir_all(&self.plugins_dir)?;
+        let temp_archive = self
+            .plugins_dir
+            .join(format!(".download-{}.xplugin", uuid::Uuid::new_v4()));
+        std::fs::write(&temp_archive, bytes)?;
+        let result = self.import_from_archive(&temp_archive);
+        let _ = std::fs::remove_file(&temp_archive);
+        result
     }
 
     pub fn import_from_archive(&self, archive_path: &Path) -> Result<InstalledExternalPlugin, AppError> {
@@ -261,6 +486,15 @@ impl PluginManager {
 
     pub fn uninstall(&self, plugin_id: &str) -> Result<(), AppError> {
         validate_plugin_id(plugin_id)?;
+
+        // If mounted in dev mode, unmount only (never delete developer's source directory)
+        let mut mounts = self.read_dev_mounts();
+        let was_dev = mounts.iter().any(|m| m.plugin_id == plugin_id);
+        if was_dev {
+            mounts.retain(|m| m.plugin_id != plugin_id);
+            self.write_dev_mounts(&mounts)?;
+        }
+
         let dest_dir = self.plugins_dir.join(plugin_id);
         if dest_dir.exists() {
             std::fs::remove_dir_all(&dest_dir)?;
@@ -272,7 +506,12 @@ impl PluginManager {
     /// Safely resolve an asset inside a plugin directory for `xplugin://<plugin_id>/<rel_path>`
     pub fn resolve_asset(&self, plugin_id: &str, rel_path: &str) -> Result<(Vec<u8>, String), AppError> {
         validate_plugin_id(plugin_id)?;
-        let plugin_root = self.plugins_dir.join(plugin_id);
+        let plugin_root = self
+            .cache
+            .read()
+            .ok()
+            .and_then(|g| g.get(plugin_id).map(|p| PathBuf::from(&p.install_dir)))
+            .unwrap_or_else(|| self.plugins_dir.join(plugin_id));
         let canonical_root = plugin_root
             .canonicalize()
             .map_err(|_| AppError::NotFound(format!("Plugin {plugin_id} not found")))?;
@@ -389,6 +628,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn validates_plugin_id_rules() {
@@ -396,6 +636,40 @@ mod tests {
         assert!(validate_plugin_id("builtin.evil").is_err());
         assert!(validate_plugin_id("../escape").is_err());
         assert!(validate_plugin_id("UpperCase").is_err());
+    }
+
+    #[test]
+    fn enforces_semver_and_min_host_version() {
+        assert!(is_host_version_compatible(None, "0.0.1"));
+        assert!(is_host_version_compatible(Some("0.0.1"), "0.0.1"));
+        assert!(is_host_version_compatible(Some("0.1.0"), "0.2.0"));
+        assert!(!is_host_version_compatible(Some("99.0.0"), "0.0.1"));
+
+        let tmp = std::env::temp_dir().join(format!("xstarter_ver_test_{}", uuid::Uuid::new_v4()));
+        let src = tmp.join("future_plugin");
+        let store = tmp.join("plugins");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            r#"{
+              "id": "com.test.future",
+              "name": "Future",
+              "version": "1.0.0",
+              "minHostVersion": "99.0.0",
+              "modes": ["view"],
+              "entry": { "view": "index.html" },
+              "permissions": ["storage"]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(src.join("index.html"), "<p>future</p>").unwrap();
+
+        let mgr = PluginManager::new(store);
+        assert!(matches!(
+            mgr.import_from_dir(&src),
+            Err(AppError::HostVersionTooOld { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -435,6 +709,91 @@ mod tests {
     }
 
     #[test]
+    fn mounts_dev_directory_live_without_deleting_source_on_unmount() {
+        let tmp = std::env::temp_dir().join(format!("xstarter_dev_test_{}", uuid::Uuid::new_v4()));
+        let dev_src = tmp.join("my_dev_plugin");
+        let store = tmp.join("plugins");
+        std::fs::create_dir_all(&dev_src).unwrap();
+        std::fs::write(
+            dev_src.join("manifest.json"),
+            r#"{
+              "id": "com.test.devlive",
+              "name": "Dev Live",
+              "version": "0.1.0",
+              "modes": ["view"],
+              "entry": { "view": "index.html" },
+              "permissions": ["storage"]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(dev_src.join("index.html"), "<h1>v1</h1>").unwrap();
+
+        let mgr = PluginManager::new(store);
+        let mounted = mgr
+            .mount_dev_dir(&dev_src, Some("http://localhost:5175".to_string()))
+            .unwrap();
+        assert!(mounted.is_dev);
+        assert_eq!(mounted.dev_url.as_deref(), Some("http://localhost:5175"));
+
+        // Live edit in source dir is reflected immediately without re-importing
+        std::fs::write(dev_src.join("index.html"), "<h1>v2</h1>").unwrap();
+        let (bytes, _) = mgr.resolve_asset("com.test.devlive", "index.html").unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes), "<h1>v2</h1>");
+
+        // Unmounting must NOT delete developer's source directory
+        mgr.unmount_dev_plugin("com.test.devlive").unwrap();
+        assert!(mgr.list().is_empty());
+        assert!(dev_src.join("index.html").is_file());
+
+        // Non-localhost dev URL must be rejected
+        assert!(validate_dev_url("https://evil.example.com").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verifies_sha256_before_installing_archive_bytes() {
+        let tmp = std::env::temp_dir().join(format!("xstarter_sha_test_{}", uuid::Uuid::new_v4()));
+        let store = tmp.join("plugins");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("manifest.json", opts).unwrap();
+            zip.write_all(
+                br#"{
+                  "id": "com.test.remote",
+                  "name": "Remote",
+                  "version": "1.0.0",
+                  "modes": ["view"],
+                  "entry": { "view": "index.html" },
+                  "permissions": []
+                }"#,
+            )
+            .unwrap();
+            zip.start_file("index.html", opts).unwrap();
+            zip.write_all(b"<p>remote</p>").unwrap();
+            zip.finish().unwrap();
+        }
+        let archive_bytes = cursor.into_inner();
+        let mut hasher = Sha256::new();
+        hasher.update(&archive_bytes);
+        let expected_sha = hex::encode(hasher.finalize());
+
+        let mgr = PluginManager::new(store);
+        assert!(matches!(
+            mgr.install_from_archive_bytes(&archive_bytes, Some("0000deadbeef")),
+            Err(AppError::ChecksumMismatch { .. })
+        ));
+
+        let installed = mgr
+            .install_from_archive_bytes(&archive_bytes, Some(&expected_sha))
+            .unwrap();
+        assert_eq!(installed.manifest.id, "com.test.remote");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn enforces_manifest_platform_compatibility() {
         assert!(is_manifest_supported_on(&[], "linux"));
         assert!(is_manifest_supported_on(&["macos".into(), "linux".into()], "macos"));
@@ -468,13 +827,11 @@ mod tests {
         std::fs::write(src.join("index.html"), "<p>hi</p>").unwrap();
 
         let mgr = PluginManager::new(store.clone());
-        // Direct import must be rejected on unsupported platform
         assert!(matches!(
             mgr.import_from_dir(&src),
             Err(AppError::UnsupportedPlatform { .. })
         ));
 
-        // Pre-existing plugin in plugins_dir is listed as unsupported and denied permissions
         let preinstalled = store.join("com.test.other-os");
         std::fs::create_dir_all(&preinstalled).unwrap();
         std::fs::copy(src.join("manifest.json"), preinstalled.join("manifest.json")).unwrap();

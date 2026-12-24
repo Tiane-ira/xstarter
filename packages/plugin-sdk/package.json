@@ -1,8 +1,26 @@
 {
   "name": "@xstarter/plugin-sdk",
-  "version": "0.0.1",
-  "description": "TypeScript SDK and sandbox bridge for xstarter plugins",
+  "version": "0.1.0",
+  "description": "TypeScript SDK, manifest types, and sandbox bridge for xstarter plugins",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Tiane-ira/xstarter.git",
+    "directory": "packages/plugin-sdk"
+  },
+  "homepage": "https://github.com/Tiane-ira/xstarter#readme",
+  "keywords": [
+    "xstarter",
+    "plugin",
+    "sdk",
+    "launcher"
+  ],
+  "sideEffects": false,
   "type": "module",
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "main": "./dist/index.js",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -13,7 +31,9 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "pnpm clean && tsc -p tsconfig.build.json",
+    "pack:lib": "pnpm typecheck && pnpm test && pnpm build && pnpm pack --pack-destination ../../dist-sdk",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

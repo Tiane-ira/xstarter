@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-sdk/
 target/
 .DS_Store
 Thumbs.db

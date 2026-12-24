@@ -30,6 +30,22 @@ pub enum AppError {
         supported: String,
     },
 
+    #[error("Incompatible host version: plugin '{plugin_id}' requires xstarter >= {required} (current: {current})")]
+    HostVersionTooOld {
+        plugin_id: String,
+        required: String,
+        current: String,
+    },
+
+    #[error("Integrity check failed: expected SHA-256 {expected}, got {actual}")]
+    ChecksumMismatch {
+        expected: String,
+        actual: String,
+    },
+
+    #[error("Network error: {0}")]
+    Network(String),
+
     #[error("Not found: {0}")]
     NotFound(String),
 

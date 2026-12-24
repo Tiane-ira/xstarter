@@ -10,6 +10,8 @@ import { ipc, isTauriEnv } from '../ipc/client';
 
 interface PluginSandboxFrameProps {
   manifest: PluginManifest;
+  devUrl?: string | null;
+  developerMode?: boolean;
   initialQuery?: string;
   triggerId?: string;
   liveQuery: string;
@@ -44,6 +46,8 @@ const METHOD_PERMISSION_MAP: Record<string, string | null> = {
 
 export function PluginSandboxFrame({
   manifest,
+  devUrl,
+  developerMode,
   initialQuery,
   triggerId,
   liveQuery,
@@ -56,10 +60,12 @@ export function PluginSandboxFrame({
   const [error, setError] = useState<string | null>(null);
 
   const entryView = manifest.entry?.view || 'index.html';
-  const src = useMemo(
-    () => buildExternalPluginUrl(manifest.id, entryView),
-    [manifest.id, entryView],
-  );
+  const src = useMemo(() => {
+    if (developerMode && devUrl && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/.test(devUrl)) {
+      return devUrl;
+    }
+    return buildExternalPluginUrl(manifest.id, entryView);
+  }, [developerMode, devUrl, manifest.id, entryView]);
 
   const postHostEvent = (event: HostEventMessage['event'], payload: unknown) => {
     const win = iframeRef.current?.contentWindow;

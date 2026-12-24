@@ -1,7 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowUpCircle,
   ChevronRight,
+  Code2,
+  Download,
   FolderOpen,
   Info,
   Moon,
@@ -10,14 +13,22 @@ import {
   Puzzle,
   RefreshCw,
   SlidersHorizontal,
+  Store,
   Sun,
   Trash2,
 } from 'lucide-react';
+import type { PluginRegistryEntry, PluginRegistryIndex } from '@xstarter/plugin-sdk';
 import { ipc, type AppInfo, type AppSettings, type PluginStateRecord } from '../core/ipc/client';
 import { t } from '../core/i18n';
+import {
+  buildDownloadUrls,
+  diffNewPermissions,
+  fetchPluginRegistry,
+  getMarketplaceItemStatus,
+} from '../core/marketplace';
 import { formatPlatformDisplayName, formatShortcutForDisplay } from '../core/platform';
 import { getThemePresetLabel, THEME_PRESETS } from '../core/theme';
-import type { UpdateCheckOutcome } from '../core/updater';
+import { formatFileSize, type UpdateCheckOutcome } from '../core/updater';
 import type { UnifiedPluginRecord } from '../core/registry/types';
 import { ActionIcon } from '../components/ActionIcon';
 import { ConfirmDialog, type ConfirmDialogRequest } from '../components/ConfirmDialog';
@@ -68,10 +79,154 @@ export function SettingsView({
   const isDarkActive =
     settings.theme === 'dark' || (settings.theme === 'system' && systemPrefersDark);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [pluginSubTab, setPluginSubTab] = useState<'installed' | 'marketplace'>('installed');
   const [configuringPluginId, setConfiguringPluginId] = useState<string | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [confirmReq, setConfirmReq] = useState<ConfirmDialogRequest | null>(null);
   const [registryUrlInput, setRegistryUrlInput] = useState('');
+  const [mirrorPrefixInput, setMirrorPrefixInput] = useState(settings.downloadMirrorPrefix ?? '');
+  const [marketIndex, setMarketIndex] = useState<PluginRegistryIndex | null>(null);
+  const [marketLoading, setMarketLoading] = useState(false);
+  const [marketError, setMarketError] = useState<string | null>(null);
+  const [marketQuery, setMarketQuery] = useState('');
+  const [installingId, setInstallingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMirrorPrefixInput(settings.downloadMirrorPrefix ?? '');
+  }, [settings.downloadMirrorPrefix]);
+
+  const loadRegistry = useCallback(
+    async (forceRefresh = false) => {
+      setMarketLoading(true);
+      setMarketError(null);
+      try {
+        const res = await fetchPluginRegistry({
+          forceRefresh,
+          customUrls: settings.registryUrls,
+        });
+        setMarketIndex(res.index);
+      } catch (err) {
+        setMarketError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setMarketLoading(false);
+      }
+    },
+    [settings.registryUrls],
+  );
+
+  // Auto-fetch plugin registry with local TTL cache when opening Settings -> Plugins
+  useEffect(() => {
+    if (activeTab !== 'plugins') return;
+    void loadRegistry(false);
+  }, [activeTab, loadRegistry]);
+
+  const installedById = useMemo(() => {
+    const map = new Map<string, UnifiedPluginRecord>();
+    for (const p of plugins) map.set(p.id, p);
+    return map;
+  }, [plugins]);
+
+  const updatesById = useMemo(() => {
+    const map = new Map<string, PluginRegistryEntry>();
+    for (const entry of marketIndex?.plugins ?? []) {
+      const installed = installedById.get(entry.id);
+      if (!installed || installed.sourceType !== 'external') continue;
+      const status = getMarketplaceItemStatus(
+        entry,
+        installed.manifest.version,
+        platformOs,
+        appInfo?.version,
+      );
+      if (status === 'update-available') {
+        map.set(entry.id, entry);
+      }
+    }
+    return map;
+  }, [marketIndex, installedById, platformOs, appInfo?.version]);
+
+  const filteredMarketPlugins = useMemo(() => {
+    const list = marketIndex?.plugins ?? [];
+    const q = marketQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((item) => {
+      const haystack = [
+        item.name,
+        item.id,
+        item.slug,
+        item.description,
+        ...(item.categories ?? []),
+        ...(item.tags ?? []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [marketIndex, marketQuery]);
+
+  const performRemoteInstall = async (entry: PluginRegistryEntry, isUpdate: boolean) => {
+    setInstallingId(entry.id);
+    try {
+      const urls = buildDownloadUrls(entry.downloadUrl, settings.downloadMirrorPrefix);
+      const [primary, ...fallbacks] = urls;
+      if (!primary) throw new Error('Missing download URL');
+      const installed = await ipc.installRemotePlugin(primary, entry.sha256, fallbacks);
+      await onReloadPlugins();
+      showToast(
+        isZh
+          ? `${isUpdate ? '已更新' : '已安装'} ${installed.manifest.name} v${installed.manifest.version}`
+          : `${isUpdate ? 'Updated' : 'Installed'} ${installed.manifest.name} v${installed.manifest.version}`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
+  const requestInstallOrUpdate = (entry: PluginRegistryEntry) => {
+    const existing = installedById.get(entry.id);
+    const isUpdate = Boolean(existing);
+    const newPerms = isUpdate
+      ? diffNewPermissions(existing?.manifest.permissions, entry.permissions)
+      : [...entry.permissions];
+
+    const lines: string[] = [];
+    if (isUpdate && existing) {
+      lines.push(
+        isZh
+          ? `版本：v${existing.manifest.version} → v${entry.version}`
+          : `Version: v${existing.manifest.version} → v${entry.version}`,
+      );
+    } else {
+      lines.push(isZh ? `版本：v${entry.version}` : `Version: v${entry.version}`);
+    }
+    if (newPerms.length > 0) {
+      lines.push(
+        isZh
+          ? `${isUpdate ? '新增权限' : '声明权限'}：${newPerms.join(', ')}`
+          : `${isUpdate ? 'New permissions' : 'Permissions'}: ${newPerms.join(', ')}`,
+      );
+    }
+    if (entry.changelog) {
+      lines.push('');
+      lines.push(entry.changelog);
+    }
+
+    setConfirmReq({
+      title: isUpdate
+        ? isZh
+          ? `更新「${entry.name}」`
+          : `Update "${entry.name}"`
+        : isZh
+          ? `安装「${entry.name}」`
+          : `Install "${entry.name}"`,
+      message: lines.join('\n'),
+      confirmLabel: isUpdate ? (isZh ? '立即更新' : 'Update') : isZh ? '安装' : 'Install',
+      cancelLabel: t(lang, 'cancel'),
+      destructive: false,
+      onConfirm: () => performRemoteInstall(entry, isUpdate),
+    });
+  };
 
   const importMenuId = useId();
   const importTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -116,6 +271,25 @@ export function SettingsView({
       await onReloadPlugins();
       showToast(
         isZh ? `已安装 ${installed.manifest.name}` : `Installed ${installed.manifest.name}`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleMountDevDir = async () => {
+    closeImportMenu();
+    try {
+      const dir = await ipc.pickDirectory(
+        isZh ? '选择插件构建输出目录（如 plugins/<slug>/dist）' : 'Select plugin dist folder to mount',
+      );
+      if (!dir) return;
+      const mounted = await ipc.mountDevPlugin(dir);
+      await onReloadPlugins();
+      showToast(
+        isZh
+          ? `已热挂载开发插件 ${mounted.manifest.name}`
+          : `Mounted dev plugin ${mounted.manifest.name}`,
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
@@ -202,146 +376,376 @@ export function SettingsView({
       </aside>
 
       <section className="settings-content scroller">
-        {/* Tab 1: Plugin List */}
+        {/* Tab 1: Plugin List & Online Marketplace */}
         {activeTab === 'plugins' && !configuringPlugin && (
           <div className="settings-section">
             <div className="section-header-row">
-              <h2 className="section-title">{t(lang, 'tabPlugins')}</h2>
-              <div className="btn-row">
+              <div className="segmented-tabs" role="tablist" aria-label={t(lang, 'tabPlugins')}>
                 <button
-                  ref={importTriggerRef}
                   type="button"
-                  className="btn-primary btn-sm"
-                  {...({ popoverTarget: importMenuId } as Record<string, unknown>)}
+                  role="tab"
+                  aria-selected={pluginSubTab === 'installed'}
+                  className={`seg-btn ${pluginSubTab === 'installed' ? 'active' : ''}`}
+                  onClick={() => setPluginSubTab('installed')}
                 >
-                  <Plus size={14} />
-                  <span>{isZh ? '导入插件' : 'Import'}</span>
+                  <span>{t(lang, 'pluginsInstalledTab')}</span>
+                  {updatesById.size > 0 && (
+                    <span className="update-dot inline" aria-hidden="true" />
+                  )}
                 </button>
-                <div
-                  ref={importMenuRef}
-                  id={importMenuId}
-                  popover="auto"
-                  className="xs-popover-menu"
-                  role="menu"
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={pluginSubTab === 'marketplace'}
+                  className={`seg-btn ${pluginSubTab === 'marketplace' ? 'active' : ''}`}
+                  onClick={() => setPluginSubTab('marketplace')}
                 >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="xs-popover-item"
-                    onClick={() => void handleImportArchive()}
-                  >
-                    <PackagePlus size={14} />
-                    <span>{t(lang, 'installFromArchive')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="xs-popover-item"
-                    onClick={() => void handleImportDir()}
-                  >
-                    <FolderOpen size={14} />
-                    <span>{t(lang, 'installFromDir')}</span>
-                  </button>
-                </div>
+                  <Store size={12} aria-hidden="true" />
+                  <span>{t(lang, 'pluginsMarketTab')}</span>
+                </button>
+              </div>
+              <div className="btn-row">
+                {pluginSubTab === 'installed' && (
+                  <>
+                    <button
+                      ref={importTriggerRef}
+                      type="button"
+                      className="btn-primary btn-sm"
+                      {...({ popoverTarget: importMenuId } as Record<string, unknown>)}
+                    >
+                      <Plus size={14} />
+                      <span>{isZh ? '导入插件' : 'Import'}</span>
+                    </button>
+                    <div
+                      ref={importMenuRef}
+                      id={importMenuId}
+                      popover="auto"
+                      className="xs-popover-menu"
+                      role="menu"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="xs-popover-item"
+                        onClick={() => void handleImportArchive()}
+                      >
+                        <PackagePlus size={14} />
+                        <span>{t(lang, 'installFromArchive')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="xs-popover-item"
+                        onClick={() => void handleImportDir()}
+                      >
+                        <FolderOpen size={14} />
+                        <span>{t(lang, 'installFromDir')}</span>
+                      </button>
+                      {settings.developerMode && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="xs-popover-item"
+                          onClick={() => void handleMountDevDir()}
+                        >
+                          <Code2 size={14} />
+                          <span>{t(lang, 'mountDevDir')}</span>
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
                 <button
                   type="button"
                   className="btn-icon"
-                  title={t(lang, 'reloadPlugins')}
-                  aria-label={t(lang, 'reloadPlugins')}
-                  onClick={() =>
-                    void onReloadPlugins().then(() =>
-                      showToast(isZh ? '已重载插件' : 'Plugins reloaded'),
-                    )
+                  title={
+                    pluginSubTab === 'marketplace'
+                      ? isZh
+                        ? '刷新插件商店'
+                        : 'Refresh Marketplace'
+                      : t(lang, 'reloadPlugins')
                   }
+                  aria-label={t(lang, 'reloadPlugins')}
+                  onClick={() => {
+                    if (pluginSubTab === 'marketplace') {
+                      void loadRegistry(true).then(() =>
+                        showToast(isZh ? '已刷新插件商店' : 'Marketplace refreshed'),
+                      );
+                    } else {
+                      void Promise.all([onReloadPlugins(), loadRegistry(true)]).then(() =>
+                        showToast(isZh ? '已重载插件' : 'Plugins reloaded'),
+                      );
+                    }
+                  }}
                 >
                   <RefreshCw size={14} />
                 </button>
               </div>
             </div>
 
-            <div className="settings-group">
-              {plugins.map((plugin) => (
-                <div
-                  key={plugin.id}
-                  className={`plugin-row ${plugin.state.enabled && plugin.supportedOnCurrentPlatform ? '' : 'is-disabled'} ${plugin.supportedOnCurrentPlatform ? '' : 'is-unsupported'}`}
-                >
-                  <button
-                    type="button"
-                    className="plugin-row-main"
-                    onClick={() => setConfiguringPluginId(plugin.id)}
-                  >
-                    <ActionIcon
-                      iconType={plugin.builtin?.iconType ?? 'plugin'}
-                      iconUrl={plugin.iconUrl}
-                      pluginId={plugin.id}
-                    />
-                    <div className="plugin-meta">
-                      <div className="plugin-title-row">
-                        <span className="plugin-name">{plugin.manifest.name}</span>
-                        {plugin.sourceType === 'external' && (
-                          <span className="source-badge external">{t(lang, 'externalBadge')}</span>
-                        )}
-                        {!plugin.supportedOnCurrentPlatform && (
-                          <span className="source-badge unsupported">
-                            {t(lang, 'unsupportedPlatformBadge')}
-                          </span>
-                        )}
-                      </div>
-                      {plugin.manifest.description && (
-                        <p className="plugin-desc">{plugin.manifest.description}</p>
-                      )}
-                    </div>
-                  </button>
-
-                  <div className="plugin-row-controls">
-                    {plugin.sourceType === 'external' && (
+            {pluginSubTab === 'installed' && (
+              <div className="settings-group">
+                {plugins.map((plugin) => {
+                  const availableUpdate = updatesById.get(plugin.id);
+                  return (
+                    <div
+                      key={plugin.id}
+                      className={`plugin-row ${plugin.state.enabled && plugin.supportedOnCurrentPlatform ? '' : 'is-disabled'} ${plugin.supportedOnCurrentPlatform ? '' : 'is-unsupported'}`}
+                    >
                       <button
                         type="button"
-                        className="btn-icon danger row-reveal-action"
-                        title={t(lang, 'uninstall')}
-                        aria-label={t(lang, 'uninstall')}
-                        onClick={() =>
-                          setConfirmReq({
-                            title: t(lang, 'confirmUninstallTitle'),
-                            message: isZh
-                              ? `卸载「${plugin.manifest.name}」并清除本地数据？`
-                              : `Uninstall "${plugin.manifest.name}" and delete its local data?`,
-                            confirmLabel: t(lang, 'uninstall'),
-                            cancelLabel: t(lang, 'cancel'),
-                            destructive: true,
-                            onConfirm: async () => {
-                              await ipc.uninstallExternalPlugin(plugin.id);
-                              await onReloadPlugins();
-                              showToast(isZh ? '已卸载' : 'Uninstalled');
-                            },
-                          })
-                        }
+                        className="plugin-row-main"
+                        onClick={() => setConfiguringPluginId(plugin.id)}
                       >
-                        <Trash2 size={14} />
+                        <ActionIcon
+                          iconType={plugin.builtin?.iconType ?? 'plugin'}
+                          iconUrl={plugin.iconUrl}
+                          pluginId={plugin.id}
+                        />
+                        <div className="plugin-meta">
+                          <div className="plugin-title-row">
+                            <span className="plugin-name">{plugin.manifest.name}</span>
+                            {plugin.sourceType === 'external' && (
+                              <span className="source-badge external">
+                                {t(lang, 'externalBadge')}
+                              </span>
+                            )}
+                            {plugin.isDev && (
+                              <span className="source-badge dev">{t(lang, 'devBadge')}</span>
+                            )}
+                            {plugin.hostVersionCompatible === false && (
+                              <span className="source-badge unsupported">
+                                {isZh
+                                  ? `需要 xstarter ≥ v${plugin.manifest.minHostVersion}`
+                                  : `Requires xstarter ≥ v${plugin.manifest.minHostVersion}`}
+                              </span>
+                            )}
+                            {!plugin.supportedOnCurrentPlatform &&
+                              plugin.hostVersionCompatible !== false && (
+                                <span className="source-badge unsupported">
+                                  {t(lang, 'unsupportedPlatformBadge')}
+                                </span>
+                              )}
+                          </div>
+                          {plugin.manifest.description && (
+                            <p className="plugin-desc">{plugin.manifest.description}</p>
+                          )}
+                        </div>
                       </button>
-                    )}
-                    <input
-                      type="checkbox"
-                      role="switch"
-                      className="toggle-switch"
-                      aria-label={plugin.manifest.name}
-                      disabled={!plugin.supportedOnCurrentPlatform}
-                      checked={plugin.supportedOnCurrentPlatform && plugin.state.enabled}
-                      onChange={(e) => void onTogglePlugin(plugin, e.target.checked)}
-                    />
-                    <button
-                      type="button"
-                      className="btn-icon plugin-chevron"
-                      title={t(lang, 'configure')}
-                      aria-label={`${t(lang, 'configure')} ${plugin.manifest.name}`}
-                      onClick={() => setConfiguringPluginId(plugin.id)}
-                    >
-                      <ChevronRight size={15} />
-                    </button>
-                  </div>
+
+                      <div className="plugin-row-controls">
+                        {availableUpdate && !plugin.isDev && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            disabled={installingId === plugin.id}
+                            onClick={() => requestInstallOrUpdate(availableUpdate)}
+                          >
+                            <ArrowUpCircle size={12} />
+                            <span>
+                              {installingId === plugin.id
+                                ? isZh
+                                  ? '更新中…'
+                                  : 'Updating…'
+                                : `v${availableUpdate.version}`}
+                            </span>
+                          </button>
+                        )}
+                        {plugin.sourceType === 'external' && (
+                          <button
+                            type="button"
+                            className="btn-icon danger row-reveal-action"
+                            title={plugin.isDev ? (isZh ? '取消挂载' : 'Unmount') : t(lang, 'uninstall')}
+                            aria-label={t(lang, 'uninstall')}
+                            onClick={() =>
+                              setConfirmReq({
+                                title: plugin.isDev
+                                  ? isZh
+                                    ? '取消开发挂载'
+                                    : 'Unmount Dev Plugin'
+                                  : t(lang, 'confirmUninstallTitle'),
+                                message: plugin.isDev
+                                  ? isZh
+                                    ? `取消挂载「${plugin.manifest.name}」？（不会删除本地源码目录）`
+                                    : `Unmount "${plugin.manifest.name}"? (Local source folder will not be deleted.)`
+                                  : isZh
+                                    ? `卸载「${plugin.manifest.name}」并清除本地数据？`
+                                    : `Uninstall "${plugin.manifest.name}" and delete its local data?`,
+                                confirmLabel: plugin.isDev
+                                  ? isZh
+                                    ? '取消挂载'
+                                    : 'Unmount'
+                                  : t(lang, 'uninstall'),
+                                cancelLabel: t(lang, 'cancel'),
+                                destructive: !plugin.isDev,
+                                onConfirm: async () => {
+                                  if (plugin.isDev) {
+                                    await ipc.unmountDevPlugin(plugin.id);
+                                  } else {
+                                    await ipc.uninstallExternalPlugin(plugin.id);
+                                  }
+                                  await onReloadPlugins();
+                                  showToast(
+                                    plugin.isDev
+                                      ? isZh
+                                        ? '已取消挂载'
+                                        : 'Unmounted'
+                                      : isZh
+                                        ? '已卸载'
+                                        : 'Uninstalled',
+                                  );
+                                },
+                              })
+                            }
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          className="toggle-switch"
+                          aria-label={plugin.manifest.name}
+                          disabled={!plugin.supportedOnCurrentPlatform}
+                          checked={plugin.supportedOnCurrentPlatform && plugin.state.enabled}
+                          onChange={(e) => void onTogglePlugin(plugin, e.target.checked)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-icon plugin-chevron"
+                          title={t(lang, 'configure')}
+                          aria-label={`${t(lang, 'configure')} ${plugin.manifest.name}`}
+                          onClick={() => setConfiguringPluginId(plugin.id)}
+                        >
+                          <ChevronRight size={15} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {pluginSubTab === 'marketplace' && (
+              <div className="market-pane">
+                <div className="market-search-row">
+                  <input
+                    type="search"
+                    className="text-input"
+                    placeholder={
+                      isZh ? '搜索官方外置插件名称、标签或描述…' : 'Search official plugins…'
+                    }
+                    value={marketQuery}
+                    onChange={(e) => setMarketQuery(e.target.value)}
+                  />
                 </div>
-              ))}
-            </div>
+
+                {marketLoading && !marketIndex && (
+                  <div className="market-empty">
+                    {isZh ? '正在拉取插件市场索引…' : 'Loading plugin marketplace…'}
+                  </div>
+                )}
+
+                {marketError && !marketIndex && (
+                  <div className="update-banner error">
+                    <Info size={15} />
+                    <span>{marketError}</span>
+                  </div>
+                )}
+
+                {marketIndex && filteredMarketPlugins.length === 0 && (
+                  <div className="market-empty">
+                    {isZh ? '暂无匹配的插件' : 'No matching plugins found'}
+                  </div>
+                )}
+
+                {filteredMarketPlugins.length > 0 && (
+                  <div className="settings-group">
+                    {filteredMarketPlugins.map((entry) => {
+                      const installed = installedById.get(entry.id);
+                      const status = getMarketplaceItemStatus(
+                        entry,
+                        installed?.manifest.version,
+                        platformOs,
+                        appInfo?.version,
+                      );
+                      const isBusy = installingId === entry.id;
+                      const sizeLabel = formatFileSize(entry.size);
+                      return (
+                        <div key={entry.id} className="market-row">
+                          <ActionIcon
+                            iconType="plugin"
+                            iconUrl={entry.iconUrl}
+                            pluginId={entry.id}
+                          />
+                          <div className="plugin-meta">
+                            <div className="plugin-title-row">
+                              <span className="plugin-name">{entry.name}</span>
+                              <span className="version-tag">v{entry.version}</span>
+                              {sizeLabel && <span className="muted-text">{sizeLabel}</span>}
+                            </div>
+                            <p className="plugin-desc">{entry.description}</p>
+                            <div className="market-meta-row">
+                              <span>{entry.author}</span>
+                              {entry.permissions.length > 0 && (
+                                <span>
+                                  {isZh ? '权限' : 'Perms'}: {entry.permissions.join(', ')}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="plugin-row-controls">
+                            {status === 'not-installed' && (
+                              <button
+                                type="button"
+                                className="btn-primary btn-sm"
+                                disabled={isBusy}
+                                onClick={() => requestInstallOrUpdate(entry)}
+                              >
+                                <Download size={13} />
+                                <span>
+                                  {isBusy ? (isZh ? '安装中…' : 'Installing…') : isZh ? '安装' : 'Install'}
+                                </span>
+                              </button>
+                            )}
+                            {status === 'update-available' && (
+                              <button
+                                type="button"
+                                className="btn-primary btn-sm"
+                                disabled={isBusy}
+                                onClick={() => requestInstallOrUpdate(entry)}
+                              >
+                                <ArrowUpCircle size={13} />
+                                <span>
+                                  {isBusy ? (isZh ? '更新中…' : 'Updating…') : isZh ? '更新' : 'Update'}
+                                </span>
+                              </button>
+                            )}
+                            {status === 'installed' && (
+                              <span className="source-badge external">
+                                {isZh ? '已安装' : 'Installed'}
+                              </span>
+                            )}
+                            {status === 'incompatible-platform' && (
+                              <span className="source-badge unsupported">
+                                {t(lang, 'unsupportedPlatformBadge')}
+                              </span>
+                            )}
+                            {status === 'incompatible-host' && (
+                              <span className="source-badge unsupported">
+                                {isZh
+                                  ? `需 ≥ v${entry.minHostVersion}`
+                                  : `Requires ≥ v${entry.minHostVersion}`}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -706,11 +1110,50 @@ export function SettingsView({
                   <option value="en-US">English</option>
                 </select>
               </div>
+
+              <div className="group-row">
+                <div className="group-row-info">
+                  <div className="setting-label">{t(lang, 'developerModeLabel')}</div>
+                  <div className="setting-desc">{t(lang, 'developerModeDesc')}</div>
+                </div>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="toggle-switch"
+                  aria-label={t(lang, 'developerModeLabel')}
+                  checked={Boolean(settings.developerMode)}
+                  onChange={(e) =>
+                    void onUpdateSettings({ ...settings, developerMode: e.target.checked })
+                  }
+                />
+              </div>
             </div>
 
             <details className="xs-disclosure">
               <summary>{t(lang, 'registryReserved')}</summary>
               <div className="xs-disclosure-body">
+                <div className="config-field">
+                  <label htmlFor="mirror-prefix-input">{t(lang, 'mirrorPrefixLabel')}</label>
+                  <div className="inline-form-row">
+                    <input
+                      id="mirror-prefix-input"
+                      type="url"
+                      className="text-input"
+                      value={mirrorPrefixInput}
+                      placeholder={t(lang, 'mirrorPrefixPlaceholder')}
+                      onChange={(e) => setMirrorPrefixInput(e.target.value)}
+                      onBlur={() => {
+                        const nextPrefix = mirrorPrefixInput.trim();
+                        if (nextPrefix !== (settings.downloadMirrorPrefix ?? '')) {
+                          void onUpdateSettings({
+                            ...settings,
+                            downloadMirrorPrefix: nextPrefix,
+                          });
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
                 <div className="inline-form-row">
                   <input
                     type="url"

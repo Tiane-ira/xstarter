@@ -11,6 +11,8 @@ pub struct AppSettings {
     pub theme_preset: String, // "indigo" | "ocean" | "emerald" | "amber" | "rose" | "graphite"
     pub language: String,     // "zh-CN" | "en-US"
     pub registry_urls: Vec<String>,
+    pub developer_mode: bool,
+    pub download_mirror_prefix: String,
 }
 
 impl Default for AppSettings {
@@ -23,6 +25,8 @@ impl Default for AppSettings {
             theme_preset: "indigo".to_string(),
             language: "zh-CN".to_string(),
             registry_urls: vec![],
+            developer_mode: false,
+            download_mirror_prefix: String::new(),
         }
     }
 }
@@ -86,10 +90,18 @@ pub struct PluginManifest {
     #[serde(default = "default_api_version")]
     pub api_version: String,
     #[serde(default)]
+    pub min_host_version: Option<String>,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub author: String,
     pub icon: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
     /// Supported host platforms ("windows", "macos", "linux"). Empty means all platforms.
     #[serde(default)]
     pub platforms: Vec<String>,
@@ -115,6 +127,16 @@ pub struct InstalledExternalPlugin {
     pub install_dir: String,
     pub icon_url: Option<String>,
     pub supported_on_current_platform: bool,
+    #[serde(default = "default_true")]
+    pub host_version_compatible: bool,
+    #[serde(default)]
+    pub is_dev: bool,
+    #[serde(default)]
+    pub dev_url: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

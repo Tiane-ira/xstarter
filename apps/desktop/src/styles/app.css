@@ -950,6 +950,61 @@ body,
   color: var(--success);
 }
 
+.source-badge.dev {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.market-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.market-search-row {
+  display: flex;
+  gap: 8px;
+}
+
+.market-search-row .text-input {
+  flex: 1;
+}
+
+.market-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 14px;
+}
+
+.market-row + .market-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.market-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.market-empty {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.btn-xs {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
 .source-badge.unsupported {
   background: var(--danger-soft);
   color: var(--danger);

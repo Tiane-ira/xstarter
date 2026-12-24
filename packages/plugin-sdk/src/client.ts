@@ -4,6 +4,7 @@ import type {
   HostEventMessage,
   HostPlatformInfo,
   PluginManifest,
+  PluginPermission,
   PluginPlatform,
   PluginReadyMessage,
   TriggerInputPayload,
@@ -12,12 +13,79 @@ import type {
 
 export const VALID_PLUGIN_PLATFORMS: readonly PluginPlatform[] = ['windows', 'macos', 'linux'];
 
+export const VALID_PLUGIN_PERMISSIONS: readonly PluginPermission[] = [
+  'clipboard.read',
+  'clipboard.write',
+  'storage',
+  'shell.open',
+];
+
 export function normalizePlatformName(os: string | null | undefined): PluginPlatform | null {
   const lower = (os ?? '').trim().toLowerCase();
   if (lower === 'windows' || lower === 'win32') return 'windows';
   if (lower === 'macos' || lower === 'darwin') return 'macos';
   if (lower === 'linux') return 'linux';
   return null;
+}
+
+/**
+ * Compares two SemVer strings (strips optional leading 'v' and build metadata).
+ * Returns > 0 if a > b, < 0 if a < b, 0 if equal.
+ */
+export function compareSemver(a: string, b: string): number {
+  const normalize = (v: string) => {
+    const clean = v.trim().replace(/^v/i, '').split('+')[0] ?? '';
+    const dashIdx = clean.indexOf('-');
+    const core = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+    const pre = dashIdx >= 0 ? clean.slice(dashIdx + 1) : '';
+    const nums = (core || '0.0.0').split('.').map((n) => Number.parseInt(n, 10) || 0);
+    while (nums.length < 3) nums.push(0);
+    return { nums, pre };
+  };
+
+  const pa = normalize(a);
+  const pb = normalize(b);
+
+  for (let i = 0; i < 3; i++) {
+    if (pa.nums[i] !== pb.nums[i]) {
+      return pa.nums[i] - pb.nums[i];
+    }
+  }
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+
+  const aIds = pa.pre.split('.');
+  const bIds = pb.pre.split('.');
+  const len = Math.max(aIds.length, bIds.length);
+  for (let i = 0; i < len; i++) {
+    const ai = aIds[i];
+    const bi = bIds[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) - Number(bi);
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ai < bi ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Checks whether the current host version satisfies a plugin's `minHostVersion`.
+ * Omitted or empty `minHostVersion` means compatible with any host version.
+ */
+export function isHostVersionCompatible(
+  minHostVersion: string | null | undefined,
+  currentHostVersion: string | null | undefined,
+): boolean {
+  const min = (minHostVersion ?? '').trim();
+  const current = (currentHostVersion ?? '').trim();
+  if (!min || !current) return true;
+  return compareSemver(current, min) >= 0;
 }
 
 /**
