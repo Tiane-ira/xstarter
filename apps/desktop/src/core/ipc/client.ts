@@ -117,7 +117,7 @@ export const ipc = {
     if (!isTauriEnv()) {
       return {
         name: 'xstarter',
-        version: '0.0.1',
+        version: '0.0.2',
         os: 'web',
         arch: 'browser',
         tauriVersion: '2.x',

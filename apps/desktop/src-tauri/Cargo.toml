@@ -1,6 +1,6 @@
 [package]
 name = "xstarter"
-version = "0.0.1"
+version = "0.0.2"
 description = "Cross-platform extensible launcher and plugin host"
 authors = ["xstarter"]
 edition = "2021"
