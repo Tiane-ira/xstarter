@@ -794,6 +794,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live network smoke test against GitHub Releases"]
+    fn downloads_and_installs_official_json_formatter_via_reqwest() {
+        let url = "https://github.com/Tiane-ira/xstarter-plugin/releases/download/json-formatter@1.1.0/json-formatter-1.1.0.xplugin";
+        let expected_sha = "8bf43ff39cb0b3bc8e11a4db9893e7ededcb0aceb7c40f3eb6bc13c27db51c55";
+
+        let bytes = tauri::async_runtime::block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .user_agent("xstarter-test/0.0.1")
+                .build()
+                .expect("build reqwest client");
+            let resp = client.get(url).send().await.expect("GET json-formatter");
+            assert!(resp.status().is_success(), "HTTP {}", resp.status());
+            resp.bytes().await.expect("read body").to_vec()
+        });
+
+        let tmp = std::env::temp_dir().join(format!("xstarter_live_test_{}", uuid::Uuid::new_v4()));
+        let mgr = PluginManager::new(tmp.join("plugins"));
+        let installed = mgr
+            .install_from_archive_bytes(&bytes, Some(expected_sha))
+            .expect("install official json-formatter");
+        assert_eq!(installed.manifest.id, "com.xstarter.json-formatter");
+        assert_eq!(installed.manifest.version, "1.1.0");
+        let (html, mime) = mgr.resolve_asset("com.xstarter.json-formatter", "index.html").unwrap();
+        assert!(!html.is_empty());
+        assert!(mime.contains("text/html"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn enforces_manifest_platform_compatibility() {
         assert!(is_manifest_supported_on(&[], "linux"));
         assert!(is_manifest_supported_on(&["macos".into(), "linux".into()], "macos"));

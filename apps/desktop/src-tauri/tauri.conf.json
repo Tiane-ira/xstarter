@@ -30,7 +30,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' xplugin: asset: http://asset.localhost https://asset.localhost; connect-src 'self' https: http: ipc: http://ipc.localhost; img-src 'self' data: blob: xplugin: asset: http://asset.localhost https://asset.localhost; style-src 'self' 'unsafe-inline' xplugin:; script-src 'self' 'unsafe-inline' xplugin:; frame-src 'self' xplugin: http://xplugin.localhost https://xplugin.localhost; worker-src 'self' blob: xplugin: http://xplugin.localhost https://xplugin.localhost;"
+      "csp": "default-src 'self' xplugin: asset: http://asset.localhost https://asset.localhost; connect-src 'self' https: http: ipc: http://ipc.localhost; img-src 'self' data: blob: https: xplugin: asset: http://asset.localhost https://asset.localhost; style-src 'self' 'unsafe-inline' xplugin:; script-src 'self' 'unsafe-inline' xplugin:; frame-src 'self' xplugin: http://xplugin.localhost https://xplugin.localhost http://localhost:* http://127.0.0.1:*; worker-src 'self' blob: xplugin: http://xplugin.localhost https://xplugin.localhost;"
     }
   },
   "bundle": {

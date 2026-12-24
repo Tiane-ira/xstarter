@@ -288,7 +288,7 @@ pub async fn install_remote_plugin(
     }
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(60))
         .user_agent(format!("xstarter/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| AppError::Network(e.to_string()))?;
@@ -302,13 +302,16 @@ pub async fn install_remote_plugin(
                     downloaded = Some(b.to_vec());
                     break;
                 }
-                Err(e) => last_err = format!("{url}: {e}"),
+                Err(e) => last_err = format!("{url}: {e:?}"),
             },
             Ok(resp) => {
                 last_err = format!("{url}: HTTP {}", resp.status());
             }
             Err(e) => {
-                last_err = format!("{url}: {e}");
+                let detail = std::error::Error::source(&e)
+                    .map(|src| format!("{e} ({src})"))
+                    .unwrap_or_else(|| e.to_string());
+                last_err = format!("{url}: {detail}");
             }
         }
     }
