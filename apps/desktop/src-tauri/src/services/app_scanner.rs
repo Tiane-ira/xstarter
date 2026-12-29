@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::db::Database;
 use crate::error::AppError;
-use crate::models::{AppEntry, ManualAppInput};
+use crate::models::{AppEntry, ManualAppInput, UpdateAppEntryInput};
 use crate::platform::PlatformAdapter;
 use crate::APPLICATION_PLUGIN_ID;
 
@@ -79,7 +79,7 @@ impl AppScannerService {
     pub fn refresh_index_if_changed(&self) -> Result<bool, AppError> {
         let _guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (scanned, fp_before) = self.scan_all_sources()?;
-        let cached = self.db.list_apps()?;
+        let cached = self.db.list_raw_apps()?;
         let changed = scanned_signature(&scanned) != scanned_signature(&cached);
         if changed {
             self.db.replace_scanned_apps(&scanned)?;
@@ -214,11 +214,29 @@ impl AppScannerService {
         let fp_before = self.platform.app_sources_fingerprint(&custom_dirs);
         let mut scanned = self.platform.scan_system_apps(&self.icon_cache_dir)?;
 
+        let mut custom_entries = Vec::new();
         for dir in &custom_dirs {
             if let Ok(extra) = self.platform.scan_custom_directory(dir, &self.icon_cache_dir) {
-                scanned.extend(extra);
+                custom_entries.extend(extra);
             }
         }
+
+        // If an executable lives in a user-configured custom dir, prefer that entry over
+        // a registry-discovered duplicate pointing to the exact same path.
+        if !custom_entries.is_empty() {
+            let custom_targets: HashSet<String> = custom_entries
+                .iter()
+                .map(|e| normalized_exec_key(e.target_path.as_deref().unwrap_or(&e.exec_path)))
+                .collect();
+            scanned.retain(|e| {
+                e.source != "registry"
+                    || !custom_targets.contains(&normalized_exec_key(
+                        e.target_path.as_deref().unwrap_or(&e.exec_path),
+                    ))
+            });
+            scanned.extend(custom_entries);
+        }
+
         Ok((scanned, fp_before))
     }
 
@@ -264,10 +282,113 @@ impl AppScannerService {
             working_dir: input.working_dir.filter(|s| !s.trim().is_empty()),
             icon_path,
             source: "manual".to_string(),
+            root_dir: None,
+            hidden: false,
+            customized: false,
             updated_at: Utc::now().timestamp_millis(),
         };
         self.db.upsert_manual_app(&entry)?;
         Ok(entry)
+    }
+
+    pub fn update_app_entry(&self, input: UpdateAppEntryInput) -> Result<AppEntry, AppError> {
+        let id = input.id.trim().to_string();
+        let name = input.name.trim().to_string();
+        let exec_path = input.exec_path.trim().to_string();
+        if id.is_empty() || name.is_empty() || exec_path.is_empty() {
+            return Err(AppError::Platform(
+                "Name and executable path are required".to_string(),
+            ));
+        }
+
+        let existing = self
+            .db
+            .get_raw_app(&id)?
+            .ok_or_else(|| AppError::NotFound(format!("App entry not found: {id}")))?;
+
+        let keywords = input.keywords.unwrap_or_default().trim().to_string();
+        let args = input
+            .args
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let working_dir = input
+            .working_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let now = Utc::now().timestamp_millis();
+
+        let icon_path = if exec_path != existing.exec_path {
+            self.platform
+                .extract_icon_to_png(Path::new(&exec_path), &self.icon_cache_dir)
+                .or_else(|| existing.icon_path.clone())
+        } else {
+            existing.icon_path.clone()
+        };
+
+        if existing.source == "manual" {
+            let updated = AppEntry {
+                id: existing.id.clone(),
+                name: name.clone(),
+                keywords: keywords.clone(),
+                exec_path: exec_path.clone(),
+                target_path: existing.target_path.clone(),
+                args: args.clone(),
+                working_dir: working_dir.clone(),
+                icon_path: icon_path.clone(),
+                source: "manual".to_string(),
+                root_dir: existing.root_dir.clone(),
+                hidden: input.hidden,
+                customized: false,
+                updated_at: now,
+            };
+            self.db.upsert_manual_app(&updated)?;
+            if input.hidden {
+                self.db.upsert_app_override(
+                    &id,
+                    &name,
+                    &keywords,
+                    &exec_path,
+                    args.as_deref(),
+                    working_dir.as_deref(),
+                    icon_path.as_deref(),
+                    true,
+                    now,
+                )?;
+            } else {
+                self.db.delete_app_override(&id)?;
+            }
+        } else {
+            let unchanged = name == existing.name
+                && keywords == existing.keywords
+                && exec_path == existing.exec_path
+                && args == existing.args
+                && working_dir == existing.working_dir
+                && !input.hidden;
+            if unchanged {
+                self.db.delete_app_override(&id)?;
+            } else {
+                self.db.upsert_app_override(
+                    &id,
+                    &name,
+                    &keywords,
+                    &exec_path,
+                    args.as_deref(),
+                    working_dir.as_deref(),
+                    icon_path.as_deref(),
+                    input.hidden,
+                    now,
+                )?;
+            }
+        }
+
+        self.db
+            .get_app(&id)?
+            .ok_or_else(|| AppError::NotFound(format!("App entry not found: {id}")))
+    }
+
+    pub fn reset_app_entry(&self, id: &str) -> Result<Option<AppEntry>, AppError> {
+        self.db.delete_app_override(id)?;
+        self.db.get_app(id)
     }
 
     pub fn delete_manual_app(&self, id: &str) -> Result<(), AppError> {
@@ -295,6 +416,14 @@ impl AppScannerService {
     }
 }
 
+fn normalized_exec_key(path: &str) -> String {
+    path.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
 type ScannedEntryKey<'a> = (
     &'a str,
     &'a str,
@@ -304,6 +433,7 @@ type ScannedEntryKey<'a> = (
     Option<&'a str>,
     Option<&'a str>,
     &'a str,
+    Option<&'a str>,
 );
 
 fn scanned_signature(entries: &[AppEntry]) -> BTreeMap<&str, ScannedEntryKey<'_>> {
@@ -322,6 +452,7 @@ fn scanned_signature(entries: &[AppEntry]) -> BTreeMap<&str, ScannedEntryKey<'_>
                     e.working_dir.as_deref(),
                     e.icon_path.as_deref(),
                     e.source.as_str(),
+                    e.root_dir.as_deref(),
                 ),
             )
         })
@@ -392,6 +523,9 @@ mod tests {
             working_dir: None,
             icon_path: None,
             source: "start_menu".to_string(),
+            root_dir: Some("/apps".to_string()),
+            hidden: false,
+            customized: false,
             updated_at: Utc::now().timestamp_millis(),
         }
     }
@@ -581,6 +715,50 @@ mod tests {
             .expect("list cached")
             .iter()
             .any(|a| a.name == "Delta"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scanned_entry_overrides_survive_refresh_and_can_reset() {
+        let (base, _db, _mock_state, _scan_count, service) =
+            setup_service("overrides", "fp_1", vec![sample_app("a1", "Alpha")]);
+
+        service.refresh_index().expect("initial refresh");
+
+        let edited = service
+            .update_app_entry(UpdateAppEntryInput {
+                id: "a1".to_string(),
+                name: "Alpha Pro".to_string(),
+                keywords: Some("ap alpha".to_string()),
+                exec_path: "/apps/Alpha".to_string(),
+                args: Some("--fast".to_string()),
+                working_dir: Some("/work".to_string()),
+                hidden: true,
+            })
+            .expect("update app entry");
+        assert_eq!(edited.name, "Alpha Pro");
+        assert_eq!(edited.keywords, "ap alpha");
+        assert_eq!(edited.args.as_deref(), Some("--fast"));
+        assert!(edited.hidden);
+        assert!(edited.customized);
+
+        // Unchanged raw scan does not report false-positive change or wipe overrides
+        assert!(!service.refresh_index_if_changed().expect("refresh if changed"));
+        let after_refresh = service.refresh_index().expect("force refresh");
+        assert_eq!(after_refresh.len(), 1);
+        assert_eq!(after_refresh[0].name, "Alpha Pro");
+        assert!(after_refresh[0].hidden);
+        assert!(after_refresh[0].customized);
+
+        // Resetting restores the original scanned fields
+        let restored = service
+            .reset_app_entry("a1")
+            .expect("reset app entry")
+            .expect("entry exists");
+        assert_eq!(restored.name, "Alpha");
+        assert!(!restored.hidden);
+        assert!(!restored.customized);
 
         let _ = std::fs::remove_dir_all(&base);
     }

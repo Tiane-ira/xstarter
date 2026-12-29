@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
+import { isImeComposingEvent } from '../../app/keyboard';
 import { ipc } from '../../core/ipc/client';
 import { formatShortcutForDisplay, getDefaultClipboardHotkey } from '../../core/platform';
 import type { BuiltinPluginSettingsProps } from '../../core/registry/types';
@@ -25,6 +26,10 @@ export function ClipboardSettings({
   const [maxItems, setMaxItems] = useState(currentMax);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [confirmReq, setConfirmReq] = useState<ConfirmDialogRequest | null>(null);
+
+  useEffect(() => {
+    setMaxItems(currentMax);
+  }, [currentMax]);
 
   const commitHotkey = async (next: string) => {
     await onUpdatePluginState({
@@ -95,6 +100,12 @@ export function ClipboardSettings({
             className="text-input num-input"
             value={maxItems}
             onChange={(e) => setMaxItems(Number(e.target.value))}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !isImeComposingEvent(e.nativeEvent)) {
+                e.preventDefault();
+                e.currentTarget.blur();
+              }
+            }}
             onBlur={() => void commitMaxItems(maxItems)}
           />
         </div>

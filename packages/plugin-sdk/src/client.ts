@@ -2,10 +2,14 @@ import type {
   BridgeRequestMessage,
   BridgeResponseMessage,
   HostEventMessage,
+  HostNetworkInfo,
   HostPlatformInfo,
+  NetworkFetchOptions,
+  NetworkFetchResponse,
   PluginManifest,
   PluginPermission,
   PluginPlatform,
+  PluginEscapeMessage,
   PluginReadyMessage,
   TriggerInputPayload,
   XStarterSDK,
@@ -18,6 +22,8 @@ export const VALID_PLUGIN_PERMISSIONS: readonly PluginPermission[] = [
   'clipboard.write',
   'storage',
   'shell.open',
+  'network.read',
+  'network.fetch',
 ];
 
 export function normalizePlatformName(os: string | null | undefined): PluginPlatform | null {
@@ -163,9 +169,25 @@ export function createPluginClient(options: CreatePluginClientOptions = {}): XSt
     }
   };
 
-  eventTarget.addEventListener('message', onMessage as EventListener);
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+      return;
+    }
+    if (typeof document !== 'undefined' && document.querySelector('dialog[open], [popover]:popover-open')) {
+      return;
+    }
+    const escMsg: PluginEscapeMessage = { channel: 'xstarter:plugin:escape' };
+    targetWindow.postMessage(escMsg, '*');
+  };
 
-  const call = <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+  eventTarget.addEventListener('message', onMessage as EventListener);
+  eventTarget.addEventListener('keydown', onKeyDown as EventListener);
+
+  const call = <T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    callTimeoutMs = timeoutMs,
+  ): Promise<T> => {
     const id = `xs_${Date.now()}_${++seq}`;
     const msg: BridgeRequestMessage = {
       channel: 'xstarter:bridge:req',
@@ -176,8 +198,8 @@ export function createPluginClient(options: CreatePluginClientOptions = {}): XSt
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(new Error(`Bridge call '${method}' timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        reject(new Error(`Bridge call '${method}' timed out after ${callTimeoutMs}ms`));
+      }, callTimeoutMs);
       pending.set(id, {
         resolve: resolve as (v: unknown) => void,
         reject,
@@ -223,6 +245,24 @@ export function createPluginClient(options: CreatePluginClientOptions = {}): XSt
     platform: {
       getInfo: () => call<HostPlatformInfo>('platform.getInfo'),
     },
+    network: {
+      getInfo: () => call<HostNetworkInfo>('network.getInfo'),
+      fetch: (url: string, fetchOptions?: NetworkFetchOptions) => {
+        const reqTimeout = fetchOptions?.timeoutMs ?? 10_000;
+        const clamped = Math.min(Math.max(reqTimeout, 500), 30_000);
+        return call<NetworkFetchResponse>(
+          'network.fetch',
+          {
+            url,
+            ...(fetchOptions?.method ? { method: fetchOptions.method } : {}),
+            ...(fetchOptions?.headers ? { headers: fetchOptions.headers } : {}),
+            ...(fetchOptions?.body !== undefined ? { body: fetchOptions.body } : {}),
+            timeoutMs: clamped,
+          },
+          Math.max(timeoutMs, clamped + 2_000),
+        );
+      },
+    },
     onTriggerInput(cb) {
       triggerListeners.add(cb);
       return () => triggerListeners.delete(cb);
@@ -241,6 +281,7 @@ export function createPluginClient(options: CreatePluginClientOptions = {}): XSt
     },
     destroy() {
       eventTarget.removeEventListener('message', onMessage as EventListener);
+      eventTarget.removeEventListener('keydown', onKeyDown as EventListener);
       pending.forEach((p) => {
         clearTimeout(p.timer);
         p.reject(new Error('Plugin client destroyed'));

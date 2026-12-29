@@ -160,6 +160,16 @@ body,
   flex-shrink: 0;
 }
 
+.header-esc-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  user-select: none;
+  pointer-events: none;
+}
+
 .btn-clear-query {
   width: 26px;
   height: 26px;
@@ -390,6 +400,7 @@ body,
 }
 
 .launcher-footer kbd,
+.header-esc-hint kbd,
 .kbd-pill {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1328,8 +1339,8 @@ body,
   transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
-:is(.plugin-row, .group-row, .simple-list li, .info-path-row):hover .row-reveal-action,
-:is(.plugin-row, .group-row, .simple-list li, .info-path-row):focus-within .row-reveal-action,
+:is(.plugin-row, .group-row, .simple-list li, .info-path-row, .app-entry-row):hover .row-reveal-action,
+:is(.plugin-row, .group-row, .simple-list li, .info-path-row, .app-entry-row):focus-within .row-reveal-action,
 .row-reveal-action:focus-visible,
 .row-reveal-action[data-copied] {
   opacity: 1;
@@ -2083,4 +2094,208 @@ dialog::backdrop {
 
 .spin {
   animation: spin 0.9s linear infinite;
+}
+
+/* ==========================================================================
+   Application Plugin: Directory-Grouped Indexed Entries & Inline Editor
+   ========================================================================== */
+
+.app-directory-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.app-directory-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.app-filter-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 1 230px;
+  min-width: 170px;
+}
+
+.app-filter-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.app-filter-input {
+  padding-left: 28px;
+  padding-right: 26px;
+  font-size: 12.5px;
+}
+
+.app-filter-clear {
+  position: absolute;
+  right: 2px;
+  min-inline-size: 22px;
+  min-block-size: 22px;
+}
+
+.app-dir-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.app-dir-summary {
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.app-section-summary-title {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-dir-path {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-dir-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.app-source-pill {
+  font-size: 10.5px;
+  font-weight: 550;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.app-count-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.app-dir-list {
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.app-entry-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  min-width: 0;
+  transition: background-color 110ms ease;
+}
+
+.app-entry-row + .app-entry-row,
+.app-entry-row + .app-edit-form,
+.app-edit-form + .app-entry-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.app-entry-row:hover {
+  background: var(--bg-hover);
+}
+
+.app-entry-row.is-hidden {
+  opacity: 0.56;
+}
+
+.app-entry-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.app-entry-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.app-entry-name {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-entry-keywords {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-entry-path {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-entry-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.app-edit-form {
+  padding: 10px 12px;
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.app-edit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.app-edit-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
 }

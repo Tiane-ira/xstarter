@@ -46,6 +46,7 @@ export const applicationPlugin: BuiltinPluginDefinition = {
     const items: LauncherActionItem[] = [];
 
     for (const app of ctx.apps) {
+      if (app.hidden) continue;
       const baseScore = scoreTextMatch(q, app.name, app.keywords);
       if (baseScore < 36) continue;
 
@@ -61,11 +62,15 @@ export const applicationPlugin: BuiltinPluginDefinition = {
             ? isZh
               ? '目录'
               : 'Folder'
-            : app.source === 'uwp'
-              ? 'UWP'
-              : isZh
-                ? '应用'
-                : 'App';
+            : app.source === 'desktop'
+              ? isZh
+                ? '桌面'
+                : 'Desktop'
+              : app.source === 'uwp'
+                ? 'UWP'
+                : isZh
+                  ? '应用'
+                  : 'App';
 
       const launchPath = app.targetPath?.trim() || app.execPath;
       const compactSubtitle =

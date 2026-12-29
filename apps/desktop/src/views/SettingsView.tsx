@@ -33,6 +33,7 @@ import type { UnifiedPluginRecord } from '../core/registry/types';
 import { ActionIcon } from '../components/ActionIcon';
 import { ConfirmDialog, type ConfirmDialogRequest } from '../components/ConfirmDialog';
 import { HotkeyRecorder } from '../components/HotkeyRecorder';
+import { findOpenPopover, isImeComposingEvent } from '../app/keyboard';
 import { AboutSection } from './AboutSection';
 
 export type SettingsTab = 'plugins' | 'general' | 'about';
@@ -231,11 +232,99 @@ export function SettingsView({
   const importMenuId = useId();
   const importTriggerRef = useRef<HTMLButtonElement | null>(null);
   const importMenuRef = useRef<HTMLDivElement | null>(null);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const pluginListRef = useRef<HTMLDivElement | null>(null);
+  const lastConfiguredPluginIdRef = useRef<string | null>(null);
+
+  const openPluginDetail = useCallback((pluginId: string) => {
+    lastConfiguredPluginIdRef.current = pluginId;
+    setConfiguringPluginId(pluginId);
+  }, []);
+
+  const exitPluginDetail = useCallback(() => {
+    const prevId = lastConfiguredPluginIdRef.current;
+    setConfiguringPluginId(null);
+    if (prevId) {
+      setTimeout(() => {
+        pluginListRef.current
+          ?.querySelector<HTMLButtonElement>(`button[data-plugin-id="${CSS.escape(prevId)}"]`)
+          ?.focus();
+      }, 0);
+    }
+  }, []);
 
   useEffect(() => {
     setActiveTab(initialTab);
     setConfiguringPluginId(null);
   }, [initialTab]);
+
+  // Keep keyboard focus inside Settings when entering from Launcher or tray
+  useEffect(() => {
+    const active = document.activeElement;
+    if (!active || active === document.body) {
+      sidebarRef.current?.querySelector<HTMLButtonElement>('.settings-nav-item.active')?.focus({
+        preventScroll: true,
+      });
+    }
+  }, [activeTab]);
+
+  // Step back from plugin detail page to plugin list on Escape
+  useEffect(() => {
+    if (!configuringPluginId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || isImeComposingEvent(e)) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (
+        document.querySelector('dialog[open]') ||
+        findOpenPopover() ||
+        document.querySelector('.hotkey-trigger.is-recording') ||
+        target?.closest('.app-edit-form') ||
+        (target instanceof HTMLInputElement && target.type === 'search' && target.value.length > 0)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      exitPluginDetail();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [configuringPluginId, exitPluginDetail]);
+
+  const handleSegmentedArrowKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0 || buttons.length < 2) return;
+    e.preventDefault();
+    const next = buttons[(idx + (e.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length];
+    next?.focus();
+    next?.click();
+  };
+
+  const handleSidebarArrowKey = (e: React.KeyboardEvent<HTMLElement>) => {
+    const isNext = e.key === 'ArrowDown' || e.key === 'ArrowRight';
+    const isPrev = e.key === 'ArrowUp' || e.key === 'ArrowLeft';
+    if (!isNext && !isPrev) return;
+    const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0 || buttons.length < 2) return;
+    e.preventDefault();
+    const next = buttons[(idx + (isNext ? 1 : -1) + buttons.length) % buttons.length];
+    next?.focus();
+    next?.click();
+  };
+
+  const handleMenuArrowKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const items = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
+    if (items.length === 0) return;
+    e.preventDefault();
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    const delta = e.key === 'ArrowDown' ? 1 : -1;
+    const nextIdx = idx < 0 ? (delta > 0 ? 0 : items.length - 1) : (idx + delta + items.length) % items.length;
+    items[nextIdx]?.focus();
+  };
 
   // Anchor positioning fallback when CSS position-area is unsupported
   useEffect(() => {
@@ -326,7 +415,12 @@ export function SettingsView({
 
   return (
     <div className="settings-view">
-      <aside className="settings-sidebar" aria-label={t(lang, 'settingsTitle')}>
+      <aside
+        ref={sidebarRef}
+        className="settings-sidebar"
+        aria-label={t(lang, 'settingsTitle')}
+        onKeyDown={handleSidebarArrowKey}
+      >
         <button
           type="button"
           className={`settings-nav-item ${activeTab === 'plugins' ? 'active' : ''}`}
@@ -380,7 +474,12 @@ export function SettingsView({
         {activeTab === 'plugins' && !configuringPlugin && (
           <div className="settings-section">
             <div className="section-header-row">
-              <div className="segmented-tabs" role="tablist" aria-label={t(lang, 'tabPlugins')}>
+              <div
+                className="segmented-tabs"
+                role="tablist"
+                aria-label={t(lang, 'tabPlugins')}
+                onKeyDown={handleSegmentedArrowKey}
+              >
                 <button
                   type="button"
                   role="tab"
@@ -422,6 +521,7 @@ export function SettingsView({
                       popover="auto"
                       className="xs-popover-menu"
                       role="menu"
+                      onKeyDown={handleMenuArrowKey}
                     >
                       <button
                         type="button"
@@ -484,7 +584,7 @@ export function SettingsView({
             </div>
 
             {pluginSubTab === 'installed' && (
-              <div className="settings-group">
+              <div ref={pluginListRef} className="settings-group">
                 {plugins.map((plugin) => {
                   const availableUpdate = updatesById.get(plugin.id);
                   return (
@@ -494,8 +594,9 @@ export function SettingsView({
                     >
                       <button
                         type="button"
+                        data-plugin-id={plugin.id}
                         className="plugin-row-main"
-                        onClick={() => setConfiguringPluginId(plugin.id)}
+                        onClick={() => openPluginDetail(plugin.id)}
                       >
                         <ActionIcon
                           iconType={plugin.builtin?.iconType ?? 'plugin'}
@@ -615,7 +716,7 @@ export function SettingsView({
                           className="btn-icon plugin-chevron"
                           title={t(lang, 'configure')}
                           aria-label={`${t(lang, 'configure')} ${plugin.manifest.name}`}
-                          onClick={() => setConfiguringPluginId(plugin.id)}
+                          onClick={() => openPluginDetail(plugin.id)}
                         >
                           <ChevronRight size={15} />
                         </button>
@@ -632,11 +733,22 @@ export function SettingsView({
                   <input
                     type="search"
                     className="text-input"
+                    aria-label={isZh ? '搜索插件市场' : 'Search plugin marketplace'}
                     placeholder={
                       isZh ? '搜索官方外置插件名称、标签或描述…' : 'Search official plugins…'
                     }
                     value={marketQuery}
                     onChange={(e) => setMarketQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (isImeComposingEvent(e.nativeEvent)) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                      } else if (e.key === 'Escape' && marketQuery) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setMarketQuery('');
+                      }
+                    }}
                   />
                 </div>
 
@@ -756,9 +868,9 @@ export function SettingsView({
               <button
                 type="button"
                 className="btn-icon"
-                title={isZh ? '返回插件列表' : 'Back to Plugins'}
+                title={isZh ? '返回插件列表 (Esc)' : 'Back to Plugins (Esc)'}
                 aria-label={isZh ? '返回插件列表' : 'Back to Plugins'}
-                onClick={() => setConfiguringPluginId(null)}
+                onClick={exitPluginDetail}
               >
                 <ArrowLeft size={16} />
               </button>
@@ -900,6 +1012,12 @@ export function SettingsView({
                     className="text-input"
                     defaultValue={(configuringPlugin.state.customKeywords ?? []).join(', ')}
                     placeholder={isZh ? '逗号分隔，如 fmt, json' : 'Comma-separated, e.g. fmt, json'}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !isImeComposingEvent(e.nativeEvent)) {
+                        e.preventDefault();
+                        e.currentTarget.blur();
+                      }
+                    }}
                     onBlur={(e) => {
                       const nextAliases = e.target.value
                         .split(/[,，]/)
@@ -1014,7 +1132,12 @@ export function SettingsView({
                 <div className="group-row-info">
                   <div className="setting-label">{t(lang, 'themeLabel')}</div>
                 </div>
-                <div className="segmented-tabs" role="radiogroup" aria-label={t(lang, 'themeLabel')}>
+                <div
+                  className="segmented-tabs"
+                  role="radiogroup"
+                  aria-label={t(lang, 'themeLabel')}
+                  onKeyDown={handleSegmentedArrowKey}
+                >
                   <button
                     type="button"
                     role="radio"
@@ -1061,6 +1184,7 @@ export function SettingsView({
                   className="theme-preset-grid"
                   role="radiogroup"
                   aria-label={t(lang, 'themePresetLabel')}
+                  onKeyDown={handleSegmentedArrowKey}
                 >
                   {THEME_PRESETS.map((preset) => {
                     const active = settings.themePreset === preset.id;
@@ -1142,6 +1266,12 @@ export function SettingsView({
                       value={mirrorPrefixInput}
                       placeholder={t(lang, 'mirrorPrefixPlaceholder')}
                       onChange={(e) => setMirrorPrefixInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !isImeComposingEvent(e.nativeEvent)) {
+                          e.preventDefault();
+                          e.currentTarget.blur();
+                        }
+                      }}
                       onBlur={() => {
                         const nextPrefix = mirrorPrefixInput.trim();
                         if (nextPrefix !== (settings.downloadMirrorPrefix ?? '')) {
@@ -1154,7 +1284,21 @@ export function SettingsView({
                     />
                   </div>
                 </div>
-                <div className="inline-form-row">
+                <form
+                  className="inline-form-row"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const u = registryUrlInput.trim();
+                    if (!u) return;
+                    if (!settings.registryUrls.includes(u)) {
+                      void onUpdateSettings({
+                        ...settings,
+                        registryUrls: [...settings.registryUrls, u],
+                      });
+                    }
+                    setRegistryUrlInput('');
+                  }}
+                >
                   <input
                     type="url"
                     className="text-input"
@@ -1164,24 +1308,13 @@ export function SettingsView({
                     onChange={(e) => setRegistryUrlInput(e.target.value)}
                   />
                   <button
-                    type="button"
+                    type="submit"
                     className="btn-secondary"
                     aria-label={isZh ? '添加源' : 'Add registry'}
-                    onClick={() => {
-                      const u = registryUrlInput.trim();
-                      if (!u) return;
-                      if (!settings.registryUrls.includes(u)) {
-                        void onUpdateSettings({
-                          ...settings,
-                          registryUrls: [...settings.registryUrls, u],
-                        });
-                      }
-                      setRegistryUrlInput('');
-                    }}
                   >
                     <Plus size={14} />
                   </button>
-                </div>
+                </form>
                 {settings.registryUrls.length > 0 && (
                   <ul className="simple-list">
                     {settings.registryUrls.map((url) => (

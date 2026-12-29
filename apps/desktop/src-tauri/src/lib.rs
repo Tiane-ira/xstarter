@@ -726,6 +726,8 @@ pub fn run() {
             commands::refresh_apps,
             commands::launch_app,
             commands::add_manual_app,
+            commands::update_app_entry,
+            commands::reset_app_entry,
             commands::delete_manual_app,
             commands::read_image_data_url,
             commands::list_clipboard_items,

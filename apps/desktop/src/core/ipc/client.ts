@@ -67,6 +67,14 @@ export interface ClipboardItem {
   updatedAt: number;
 }
 
+export type AppEntrySource =
+  | 'start_menu'
+  | 'desktop'
+  | 'registry'
+  | 'uwp'
+  | 'custom_dir'
+  | 'manual';
+
 export interface AppEntry {
   id: string;
   name: string;
@@ -76,7 +84,10 @@ export interface AppEntry {
   args?: string | null;
   workingDir?: string | null;
   iconPath?: string | null;
-  source: 'start_menu' | 'uwp' | 'custom_dir' | 'manual';
+  source: AppEntrySource;
+  rootDir?: string | null;
+  hidden?: boolean;
+  customized?: boolean;
   updatedAt: number;
 }
 
@@ -86,6 +97,16 @@ export interface ManualAppInput {
   execPath: string;
   args?: string;
   workingDir?: string;
+}
+
+export interface UpdateAppEntryInput {
+  id: string;
+  name: string;
+  keywords?: string;
+  execPath: string;
+  args?: string;
+  workingDir?: string;
+  hidden?: boolean;
 }
 
 export interface UsageStat {
@@ -117,7 +138,7 @@ export const ipc = {
     if (!isTauriEnv()) {
       return {
         name: 'xstarter',
-        version: '0.0.2',
+        version: '0.0.3',
         os: 'web',
         arch: 'browser',
         tauriVersion: '2.x',
@@ -267,6 +288,15 @@ export const ipc = {
 
   async addManualApp(input: ManualAppInput): Promise<AppEntry> {
     return invoke<AppEntry>('add_manual_app', { input });
+  },
+
+  async updateAppEntry(input: UpdateAppEntryInput): Promise<AppEntry> {
+    return invoke<AppEntry>('update_app_entry', { input });
+  },
+
+  async resetAppEntry(id: string): Promise<AppEntry | null> {
+    if (!isTauriEnv()) return null;
+    return invoke<AppEntry | null>('reset_app_entry', { id });
   },
 
   async deleteManualApp(id: string): Promise<void> {

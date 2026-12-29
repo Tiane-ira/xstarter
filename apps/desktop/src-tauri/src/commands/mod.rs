@@ -10,7 +10,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::error::AppError;
 use crate::models::{
     AppEntry, AppInfo, AppSettings, ClipboardItem, InstalledExternalPlugin, ManualAppInput,
-    PluginStateRecord, SystemCommandKind, UsageStat,
+    PluginStateRecord, SystemCommandKind, UpdateAppEntryInput, UsageStat,
 };
 use crate::services::clipboard::remove_files;
 use crate::AppState;
@@ -376,7 +376,7 @@ pub fn uninstall_external_plugin(
 // --- Sandboxed External Plugin SDK Bridge ---
 
 #[tauri::command]
-pub fn plugin_bridge_call(
+pub async fn plugin_bridge_call(
     app: AppHandle,
     state: State<'_, AppState>,
     plugin_id: String,
@@ -462,6 +462,15 @@ pub fn plugin_bridge_call(
             "os": crate::services::plugin_manager::current_platform(),
             "arch": std::env::consts::ARCH,
         })),
+        "network.getInfo" => {
+            require_perm(&state, &plugin_id, "network.read")?;
+            let info = crate::services::network::collect_host_network_info()?;
+            Ok(serde_json::to_value(info)?)
+        }
+        "network.fetch" => {
+            require_perm(&state, &plugin_id, "network.fetch")?;
+            crate::services::network::plugin_network_fetch(&params).await
+        }
         other => Err(AppError::NotFound(format!("Unknown bridge method: {other}"))),
     }
 }
@@ -515,6 +524,28 @@ pub fn add_manual_app(
     input: ManualAppInput,
 ) -> Result<AppEntry, AppError> {
     let entry = state.apps.add_manual_app(input)?;
+    let _ = app.emit("xstarter://apps-updated", ());
+    Ok(entry)
+}
+
+#[tauri::command]
+pub fn update_app_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateAppEntryInput,
+) -> Result<AppEntry, AppError> {
+    let entry = state.apps.update_app_entry(input)?;
+    let _ = app.emit("xstarter://apps-updated", ());
+    Ok(entry)
+}
+
+#[tauri::command]
+pub fn reset_app_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<AppEntry>, AppError> {
+    let entry = state.apps.reset_app_entry(&id)?;
     let _ = app.emit("xstarter://apps-updated", ());
     Ok(entry)
 }

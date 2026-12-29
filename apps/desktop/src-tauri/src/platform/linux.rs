@@ -181,6 +181,9 @@ impl PlatformAdapter for LinuxAdapter {
                     working_dir: resolved_wd,
                     icon_path,
                     source: "start_menu".to_string(),
+                    root_dir: Some(base_dir.to_string_lossy().to_string()),
+                    hidden: false,
+                    customized: false,
                     updated_at: now,
                 });
             }
@@ -262,6 +265,9 @@ impl PlatformAdapter for LinuxAdapter {
                             working_dir,
                             icon_path,
                             source: "custom_dir".to_string(),
+                            root_dir: Some(dir.to_string_lossy().to_string()),
+                            hidden: false,
+                            customized: false,
                             updated_at: now,
                         });
                     }
@@ -294,6 +300,9 @@ impl PlatformAdapter for LinuxAdapter {
                 working_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
                 icon_path,
                 source: "custom_dir".to_string(),
+                root_dir: Some(dir.to_string_lossy().to_string()),
+                hidden: false,
+                customized: false,
                 updated_at: now,
             });
         }

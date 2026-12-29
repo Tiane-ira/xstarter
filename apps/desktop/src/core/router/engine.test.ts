@@ -188,4 +188,29 @@ describe('routeSearchQuery', () => {
     );
     expect(exeRes[0]?.tooltip).toBe('E:\\app\\xstarter\\xstarter.exe');
   });
+
+  it('excludes hidden application entries from search and frequent lists', () => {
+    const appsWithHidden: AppEntry[] = [
+      { ...sampleApps[0]!, hidden: true },
+      sampleApps[1]!,
+    ];
+    const searchRes = routeSearchQuery({
+      ...baseArgs(),
+      apps: appsWithHidden,
+      query: 'wx',
+      plugins: makePlugins(),
+    });
+    expect(searchRes.some((r) => r.id === 'app:a1')).toBe(false);
+
+    const recentRes = routeSearchQuery({
+      ...baseArgs(),
+      apps: appsWithHidden,
+      usageMap: new Map([
+        ['app:a1', { itemKey: 'app:a1', pluginId: 'builtin.application', launchCount: 10, lastUsedAt: Date.now() }],
+      ]),
+      query: '',
+      plugins: makePlugins(),
+    });
+    expect(recentRes.some((r) => r.id === 'recent:a1')).toBe(false);
+  });
 });

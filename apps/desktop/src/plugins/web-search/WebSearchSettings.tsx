@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Plus, RotateCcw, Trash2 } from 'lucide-react';
 import type { BuiltinPluginSettingsProps } from '../../core/registry/types';
 import {
@@ -68,11 +68,38 @@ export function WebSearchSettings({
 
       <details className="xs-disclosure">
         <summary>{isZh ? '添加搜索引擎' : 'Add Search Engine'}</summary>
-        <div className="xs-disclosure-body">
+        <form
+          className="xs-disclosure-body"
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            if (!engKeyword.trim() || !engName.trim() || !engUrl.includes('{query}')) {
+              showToast(
+                isZh
+                  ? '请填写前缀、名称及含 {query} 的地址'
+                  : 'Prefix, name, and URL with {query} required',
+              );
+              return;
+            }
+            const next: WebSearchEngine[] = [
+              ...engines,
+              {
+                id: `custom_${Date.now()}`,
+                keyword: engKeyword.trim().toLowerCase(),
+                name: engName.trim(),
+                urlTemplate: engUrl.trim(),
+              },
+            ];
+            setEngKeyword('');
+            setEngName('');
+            setEngUrl('');
+            void saveEngines(next);
+          }}
+        >
           <div className="manual-form-grid">
             <input
               type="text"
               className="text-input"
+              aria-label={isZh ? '前缀' : 'Prefix'}
               value={engKeyword}
               placeholder={isZh ? '前缀（如 npm）' : 'Prefix (e.g. npm)'}
               onChange={(e) => setEngKeyword(e.target.value)}
@@ -80,6 +107,7 @@ export function WebSearchSettings({
             <input
               type="text"
               className="text-input"
+              aria-label={isZh ? '名称' : 'Name'}
               value={engName}
               placeholder={isZh ? '名称' : 'Name'}
               onChange={(e) => setEngName(e.target.value)}
@@ -87,44 +115,19 @@ export function WebSearchSettings({
             <input
               type="url"
               className="text-input span-2"
+              aria-label={isZh ? '搜索地址模板' : 'Search URL template'}
               value={engUrl}
               placeholder="https://www.npmjs.com/search?q={query}"
               onChange={(e) => setEngUrl(e.target.value)}
             />
           </div>
           <div className="form-footer-right">
-            <button
-              type="button"
-              className="btn-primary btn-sm"
-              onClick={() => {
-                if (!engKeyword.trim() || !engName.trim() || !engUrl.includes('{query}')) {
-                  showToast(
-                    isZh
-                      ? '请填写前缀、名称及含 {query} 的地址'
-                      : 'Prefix, name, and URL with {query} required',
-                  );
-                  return;
-                }
-                const next: WebSearchEngine[] = [
-                  ...engines,
-                  {
-                    id: `custom_${Date.now()}`,
-                    keyword: engKeyword.trim().toLowerCase(),
-                    name: engName.trim(),
-                    urlTemplate: engUrl.trim(),
-                  },
-                ];
-                setEngKeyword('');
-                setEngName('');
-                setEngUrl('');
-                void saveEngines(next);
-              }}
-            >
+            <button type="submit" className="btn-primary btn-sm">
               <Plus size={13} />
               <span>{isZh ? '添加' : 'Add'}</span>
             </button>
           </div>
-        </div>
+        </form>
       </details>
     </div>
   );

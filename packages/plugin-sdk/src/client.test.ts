@@ -42,6 +42,44 @@ describe('createPluginClient', () => {
               } as MessageEvent),
             );
           });
+        } else if (req.channel === 'xstarter:bridge:req' && req.method === 'network.getInfo') {
+          queueMicrotask(() => {
+            listeners.forEach((fn) =>
+              fn({
+                data: {
+                  channel: 'xstarter:bridge:res',
+                  id: req.id,
+                  ok: true,
+                  result: {
+                    hostname: 'dev-box',
+                    primaryIpv4: '192.168.1.10',
+                    primaryIpv6: null,
+                    interfaces: [],
+                  },
+                },
+              } as MessageEvent),
+            );
+          });
+        } else if (req.channel === 'xstarter:bridge:req' && req.method === 'network.fetch') {
+          queueMicrotask(() => {
+            listeners.forEach((fn) =>
+              fn({
+                data: {
+                  channel: 'xstarter:bridge:res',
+                  id: req.id,
+                  ok: true,
+                  result: {
+                    status: 200,
+                    statusText: 'OK',
+                    ok: true,
+                    url: req.params.url,
+                    headers: { 'content-type': 'application/json' },
+                    body: '{"ip":"1.2.3.4"}',
+                  },
+                },
+              } as MessageEvent),
+            );
+          });
         }
       }),
     };
@@ -64,6 +102,19 @@ describe('createPluginClient', () => {
     const platform = await sdk.platform.getInfo();
     expect(platform).toEqual({ os: 'macos', arch: 'aarch64' });
 
+    const netInfo = await sdk.network.getInfo();
+    expect(netInfo).toEqual({
+      hostname: 'dev-box',
+      primaryIpv4: '192.168.1.10',
+      primaryIpv6: null,
+      interfaces: [],
+    });
+
+    const fetched = await sdk.network.fetch('https://api.ipify.org?format=json', { timeoutMs: 5000 });
+    expect(fetched.ok).toBe(true);
+    expect(fetched.status).toBe(200);
+    expect(fetched.body).toBe('{"ip":"1.2.3.4"}');
+
     const received: string[] = [];
     sdk.onTriggerInput((p) => received.push(p.query));
     listeners.forEach((fn) =>
@@ -76,6 +127,16 @@ describe('createPluginClient', () => {
       } as MessageEvent),
     );
     expect(received).toEqual(['{"a":1}']);
+
+    listeners.forEach((fn) =>
+      fn({
+        key: 'Escape',
+        defaultPrevented: false,
+        isComposing: false,
+        keyCode: 27,
+      } as unknown as MessageEvent),
+    );
+    expect(posted.at(-1)).toEqual({ channel: 'xstarter:plugin:escape' });
 
     sdk.destroy();
   });

@@ -39,6 +39,7 @@ import { ActionIcon } from '../components/ActionIcon';
 import { ConfirmDialog, type ConfirmDialogRequest } from '../components/ConfirmDialog';
 import { wireHintTooltips } from '../core/tooltip';
 import { SettingsView, type SettingsTab } from '../views/SettingsView';
+import { findOpenPopover, resolveGlobalKeyAction } from './keyboard';
 
 type ActiveViewState =
   | { kind: 'launcher' }
@@ -150,7 +151,7 @@ export function App() {
   }, [loadBootstrap]);
 
   const handleCheckUpdates = useCallback(async (): Promise<UpdateCheckOutcome> => {
-    const currentVersion = appInfo?.version ?? '0.0.2';
+    const currentVersion = appInfo?.version ?? '0.0.3';
     updateAbortRef.current?.abort();
     const controller = new AbortController();
     updateAbortRef.current = controller;
@@ -335,6 +336,12 @@ export function App() {
     setQuery('');
   }, []);
 
+  const returnToLauncher = useCallback(() => {
+    setActiveView({ kind: 'launcher' });
+    setQuery('');
+    setTimeout(() => searchInputRef.current?.focus(), 20);
+  }, []);
+
   // Synchronous hybrid route evaluation
   const syncResults = useMemo(() => {
     if (activeView.kind !== 'launcher') return [];
@@ -493,71 +500,84 @@ export function App() {
     [settings.language, showToast],
   );
 
-  // Global keyboard shortcuts inside the launcher window (IME-safe)
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (confirmReq) return;
+  // Global window-level keyboard shortcuts (works even when focus falls to document.body, e.g. Settings)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const openPopover = findOpenPopover();
+      const selected = results[selectedIndex];
 
-      const nativeEvt = e.nativeEvent;
-      if (nativeEvt.isComposing || nativeEvt.keyCode === 229) {
-        return;
-      }
+      const action = resolveGlobalKeyAction({
+        key: e.key,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        isComposing: e.isComposing,
+        keyCode: e.keyCode,
+        defaultPrevented: e.defaultPrevented,
+        activeViewKind: activeView.kind,
+        queryLength: query.length,
+        hasOpenDialog: Boolean(confirmReq || document.querySelector('dialog[open]')),
+        hasOpenPopover: Boolean(openPopover),
+        isRecordingHotkey: Boolean(document.querySelector('.hotkey-trigger.is-recording')),
+        inHeaderAction: Boolean(target?.closest('.search-bar-right, .plugin-chip')),
+        selectedKind: selected?.kind ?? null,
+      });
 
-      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
-        e.preventDefault();
-        openSettings('plugins');
-        return;
-      }
-
-      if (e.key === 'Escape') {
-        const openPopover = document.querySelector<HTMLElement>('[popover]:popover-open');
-        if (openPopover) {
-          e.preventDefault();
-          (openPopover as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
+      switch (action.type) {
+        case 'none':
           return;
-        }
-        e.preventDefault();
-        if (activeView.kind !== 'launcher') {
-          setActiveView({ kind: 'launcher' });
+        case 'toggle-settings':
+          e.preventDefault();
+          if (activeView.kind === 'settings') {
+            returnToLauncher();
+          } else {
+            openSettings('plugins');
+          }
+          return;
+        case 'close-popover':
+          e.preventDefault();
+          (openPopover as (HTMLElement & { hidePopover?: () => void }) | null)?.hidePopover?.();
+          return;
+        case 'clear-query':
+          e.preventDefault();
           setQuery('');
-          setTimeout(() => searchInputRef.current?.focus(), 20);
-        } else if (query.length > 0) {
-          setQuery('');
-        } else {
+          searchInputRef.current?.focus();
+          return;
+        case 'return-launcher':
+          e.preventDefault();
+          returnToLauncher();
+          return;
+        case 'hide-window':
+          e.preventDefault();
           void hideWindow();
-        }
-        return;
+          return;
+        case 'move-selection':
+          e.preventDefault();
+          setSelectedIndex((prev) =>
+            results.length ? (prev + action.delta + results.length) % results.length : 0,
+          );
+          return;
+        case 'execute-selected':
+          if (!selected) return;
+          e.preventDefault();
+          void executeItem(selected);
+          return;
       }
+    };
 
-      if (activeView.kind !== 'launcher') return;
-
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setSelectedIndex((prev) => (results.length ? (prev + 1) % results.length : 0));
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setSelectedIndex((prev) =>
-          results.length ? (prev - 1 + results.length) % results.length : 0,
-        );
-      } else if (e.key === 'Enter' || e.key === 'Tab') {
-        const selected = results[selectedIndex];
-        if (!selected) return;
-        if (e.key === 'Tab' && selected.kind !== 'enter-view') return;
-        e.preventDefault();
-        void executeItem(selected);
-      }
-    },
-    [
-      activeView.kind,
-      confirmReq,
-      executeItem,
-      hideWindow,
-      openSettings,
-      query.length,
-      results,
-      selectedIndex,
-    ],
-  );
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeView.kind,
+    confirmReq,
+    executeItem,
+    hideWindow,
+    openSettings,
+    query.length,
+    results,
+    returnToLauncher,
+    selectedIndex,
+  ]);
 
   // Settings & plugin mutations
   const handleUpdateSettings = async (next: AppSettings) => {
@@ -611,18 +631,14 @@ export function App() {
     updateOutcome?.status === 'available' ? updateOutcome.release.version : null;
 
   return (
-    <div className="launcher-shell" onKeyDown={handleKeyDown}>
+    <div className="launcher-shell">
       {/* Top Search & Navigation Bar */}
       <header className="search-bar" data-tauri-drag-region>
         {activeView.kind !== 'launcher' ? (
           <button
             type="button"
             className="plugin-chip"
-            onClick={() => {
-              setActiveView({ kind: 'launcher' });
-              setQuery('');
-              setTimeout(() => searchInputRef.current?.focus(), 20);
-            }}
+            onClick={returnToLauncher}
             title={`${t(settings.language, 'escBack')} (Esc)`}
           >
             <ArrowLeft size={14} />
@@ -663,6 +679,11 @@ export function App() {
         )}
 
         <div className="search-bar-right">
+          {activeView.kind === 'settings' && (
+            <span className="header-esc-hint" aria-hidden="true">
+              <kbd>Esc</kbd> {t(settings.language, 'escBack')}
+            </span>
+          )}
           {activeView.kind !== 'settings' && query.length > 0 && (
             <button
               type="button"
@@ -780,7 +801,12 @@ export function App() {
                   <kbd>↓</kbd>
                 </span>
                 <span>
-                  <kbd>Esc</kbd> {t(settings.language, 'escHide')}
+                  <kbd>Esc</kbd>{' '}
+                  {query.length > 0
+                    ? settings.language === 'zh-CN'
+                      ? '清空'
+                      : 'Clear'
+                    : t(settings.language, 'escHide')}
                 </span>
               </div>
               <div className="footer-action">
@@ -836,10 +862,7 @@ export function App() {
               globalShortcutsSupported,
               onUpdateSettings: handleUpdateSettings,
               onUpdatePluginState: handleUpdatePluginState,
-              onCloseView: () => {
-                setActiveView({ kind: 'launcher' });
-                setQuery('');
-              },
+              onCloseView: returnToLauncher,
               showToast,
               hideWindow,
             })
@@ -853,6 +876,7 @@ export function App() {
               liveQuery={query}
               resolvedTheme={resolvedTheme}
               language={settings.language}
+              onRequestClose={returnToLauncher}
               onToast={showToast}
             />
           )}

@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use chrono::Utc;
@@ -10,25 +10,31 @@ use image::{ImageBuffer, Rgba};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::SIZE;
+use windows::core::{GUID, Interface, PCWSTR};
+use windows::Win32::Foundation::{FILETIME, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, WIN32_FIND_DATAW};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Power::SetSuspendState;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    REG_DWORD, REG_EXPAND_SZ, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+};
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHEmptyRecycleBinW,
-    SHGetFileInfoW, ShellExecuteW, ShellLink, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
-    SHERB_NOSOUND, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
+    FOLDERID_CommonStartMenu, FOLDERID_Desktop, FOLDERID_PublicDesktop, FOLDERID_StartMenu,
+    IShellItemImageFactory, IShellLinkW, KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName,
+    SHEmptyRecycleBinW, SHGetFileInfoW, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL};
 
@@ -85,64 +91,101 @@ impl PlatformAdapter for WindowsAdapter {
         let _com = ComGuard::init();
         let _ = std::fs::create_dir_all(icon_cache_dir);
         let now = Utc::now().timestamp_millis();
-        let mut results = Vec::new();
+        let mut results: Vec<AppEntry> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
+        let mut target_index: HashMap<String, usize> = HashMap::new();
 
-        // 1. Scan Start Menu .lnk shortcuts (ProgramData + Roaming AppData)
+        // 1. Scan Start Menu shortcuts (All Users + Current User, including redirected Known Folders)
         for dir in start_menu_dirs() {
             if !dir.exists() {
                 continue;
             }
-            for entry in WalkDir::new(&dir).max_depth(5).into_iter().flatten() {
+            let root_dir_str = normalize_dir_display(&dir);
+            let mut it = WalkDir::new(&dir).max_depth(5).into_iter();
+            while let Some(entry_res) = it.next() {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let path = entry.path();
+                if entry.file_type().is_dir() {
+                    if is_startup_folder(path) {
+                        it.skip_current_dir();
+                    }
+                    continue;
+                }
+                if !path.is_file() {
+                    continue;
+                }
+                scan_shortcut_file(
+                    self,
+                    path,
+                    &root_dir_str,
+                    "start_menu",
+                    "start",
+                    false,
+                    now,
+                    icon_cache_dir,
+                    &mut results,
+                    &mut seen_names,
+                    &mut target_index,
+                );
+            }
+        }
+
+        // 2. Scan Desktop shortcuts & executables (Public Desktop + User/OneDrive Desktop, depth 1)
+        for dir in desktop_dirs() {
+            if !dir.exists() {
+                continue;
+            }
+            let root_dir_str = normalize_dir_display(&dir);
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read_dir.flatten() {
                 let path = entry.path();
                 if !path.is_file() {
                     continue;
                 }
-                let ext = path
-                    .extension()
-                    .and_then(OsStr::to_str)
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_default();
-                if ext != "lnk" && ext != "url" {
-                    continue;
-                }
-                let name = match path.file_stem().and_then(OsStr::to_str) {
-                    Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-                    _ => continue,
-                };
-                let lower = name.to_lowercase();
-                if lower.contains("uninstall") || lower.contains("卸载") || lower.contains("readme") {
-                    continue;
-                }
-                if !seen_names.insert(lower) {
-                    continue;
-                }
-                let target_path = if ext == "lnk" {
-                    resolve_lnk_target(path)
-                } else {
-                    None
-                };
-                let icon_path = self.extract_icon_to_png(path, icon_cache_dir);
-                let exec_path = path.to_string_lossy().to_string();
-                results.push(AppEntry {
-                    id: make_entry_id("start", &exec_path),
-                    name,
-                    keywords: String::new(),
-                    exec_path,
-                    target_path,
-                    args: None,
-                    working_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
-                    icon_path,
-                    source: "start_menu".to_string(),
-                    updated_at: now,
-                });
+                scan_shortcut_file(
+                    self,
+                    &path,
+                    &root_dir_str,
+                    "desktop",
+                    "desktop",
+                    true,
+                    now,
+                    icon_cache_dir,
+                    &mut results,
+                    &mut seen_names,
+                    &mut target_index,
+                );
             }
         }
 
-        // 2. Scan UWP / Microsoft Store apps via Get-StartApps (hidden console)
-        if let Ok(uwp_apps) = scan_uwp_start_apps(now, icon_cache_dir, &mut seen_names) {
+        // 3. Scan UWP / Microsoft Store apps via Get-StartApps (hidden console)
+        if let Ok(uwp_apps) = scan_uwp_start_apps(now, icon_cache_dir, &mut seen_names, &target_index) {
             results.extend(uwp_apps);
         }
+
+        // 4. Scan installed applications from Windows Registry (Uninstall keys)
+        scan_registry_uninstall_apps(
+            self,
+            now,
+            icon_cache_dir,
+            &mut results,
+            &mut seen_names,
+            &mut target_index,
+        );
+
+        // 5. Scan Windows Registry App Paths (adds remaining registered EXEs & enriches keywords)
+        scan_registry_app_paths(
+            self,
+            now,
+            icon_cache_dir,
+            &mut results,
+            &mut seen_names,
+            &mut target_index,
+        );
 
         Ok(results)
     }
@@ -154,6 +197,7 @@ impl PlatformAdapter for WindowsAdapter {
         let _com = ComGuard::init();
         let _ = std::fs::create_dir_all(icon_cache_dir);
         let now = Utc::now().timestamp_millis();
+        let root_dir_str = normalize_dir_display(dir);
         let allowed_exts = ["exe", "lnk", "bat", "cmd", "ps1"];
         let mut results = Vec::new();
 
@@ -179,18 +223,27 @@ impl PlatformAdapter for WindowsAdapter {
             } else {
                 None
             };
+            let mut keywords = ext;
+            if let Some(ref target) = target_path {
+                if let Some(stem) = Path::new(target).file_stem().and_then(OsStr::to_str) {
+                    append_keyword(&mut keywords, &name, stem);
+                }
+            }
             let exec_path = path.to_string_lossy().to_string();
             let icon_path = self.extract_icon_to_png(path, icon_cache_dir);
             results.push(AppEntry {
                 id: make_entry_id("custom", &exec_path),
                 name,
-                keywords: ext,
+                keywords,
                 exec_path,
                 target_path,
                 args: None,
                 working_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
                 icon_path,
                 source: "custom_dir".to_string(),
+                root_dir: Some(root_dir_str.clone()),
+                hidden: false,
+                customized: false,
                 updated_at: now,
             });
         }
@@ -372,8 +425,18 @@ impl PlatformAdapter for WindowsAdapter {
             if !dir.exists() {
                 continue;
             }
-            for entry in WalkDir::new(&dir).max_depth(5).into_iter().flatten() {
+            let mut it = WalkDir::new(&dir).max_depth(5).into_iter();
+            while let Some(entry_res) = it.next() {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
                 let path = entry.path();
+                if entry.file_type().is_dir() {
+                    if is_startup_folder(path) {
+                        it.skip_current_dir();
+                    }
+                    continue;
+                }
                 if !path.is_file() {
                     continue;
                 }
@@ -385,6 +448,35 @@ impl PlatformAdapter for WindowsAdapter {
                 if ext == "lnk" || ext == "url" {
                     tokens.push(file_fingerprint_token(path));
                 }
+            }
+        }
+
+        for dir in desktop_dirs() {
+            if !dir.exists() {
+                continue;
+            }
+            if let Ok(read_dir) = std::fs::read_dir(&dir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let ext = path
+                        .extension()
+                        .and_then(OsStr::to_str)
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if matches!(ext.as_str(), "lnk" | "url" | "exe") {
+                        tokens.push(file_fingerprint_token(&path));
+                    }
+                }
+            }
+        }
+
+        // Track Windows Registry Uninstall & App Paths subkey counts + last-write timestamps (< 1ms)
+        for (tag, root, subkey, view) in registry_app_keys() {
+            if let Some(tok) = registry_key_fingerprint_token(tag, root, subkey, view) {
+                tokens.push(tok);
             }
         }
 
@@ -427,15 +519,836 @@ impl PlatformAdapter for WindowsAdapter {
     }
 }
 
+fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let Ok(pwstr) = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None) else {
+            return None;
+        };
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.as_ptr() as *const _));
+        path_str
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<String>, dir: PathBuf) {
+    let key = normalize_path_key(&dir.to_string_lossy());
+    if !key.is_empty() && seen.insert(key) {
+        dirs.push(dir);
+    }
+}
+
 fn start_menu_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(pd) = std::env::var("ProgramData") {
-        dirs.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    let mut seen = HashSet::new();
+
+    if let Some(p) = known_folder_path(&FOLDERID_CommonStartMenu) {
+        push_unique_dir(&mut dirs, &mut seen, p);
+    } else if let Ok(pd) = std::env::var("ProgramData") {
+        push_unique_dir(
+            &mut dirs,
+            &mut seen,
+            PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu"),
+        );
     }
-    if let Ok(ad) = std::env::var("APPDATA") {
-        dirs.push(PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu\\Programs"));
+
+    if let Some(p) = known_folder_path(&FOLDERID_StartMenu) {
+        push_unique_dir(&mut dirs, &mut seen, p);
+    } else if let Ok(ad) = std::env::var("APPDATA") {
+        push_unique_dir(
+            &mut dirs,
+            &mut seen,
+            PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu"),
+        );
     }
+
     dirs
+}
+
+fn desktop_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(p) = known_folder_path(&FOLDERID_PublicDesktop) {
+        push_unique_dir(&mut dirs, &mut seen, p);
+    } else if let Ok(pub_dir) = std::env::var("PUBLIC") {
+        push_unique_dir(&mut dirs, &mut seen, PathBuf::from(pub_dir).join("Desktop"));
+    }
+
+    if let Some(p) = known_folder_path(&FOLDERID_Desktop) {
+        push_unique_dir(&mut dirs, &mut seen, p);
+    } else if let Ok(profile) = std::env::var("USERPROFILE") {
+        push_unique_dir(&mut dirs, &mut seen, PathBuf::from(profile).join("Desktop"));
+    }
+
+    dirs
+}
+
+fn is_startup_folder(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .map(|n| n.eq_ignore_ascii_case("startup") || n == "启动")
+        .unwrap_or(false)
+}
+
+fn normalize_dir_display(path: &Path) -> String {
+    let s = path.to_string_lossy().trim().to_string();
+    if s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
+        s.trim_end_matches(['\\', '/']).to_string()
+    } else {
+        s
+    }
+}
+
+fn normalize_path_key(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn is_generic_host_exe(path: &str) -> bool {
+    let Some(file_name) = Path::new(path).file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "explorer.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "rundll32.exe"
+            | "mshta.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "conhost.exe"
+            | "wt.exe"
+            | "javaw.exe"
+            | "java.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "msiexec.exe"
+            | "mmc.exe"
+            | "control.exe"
+    )
+}
+
+fn is_noise_shortcut_name(lower: &str) -> bool {
+    lower.contains("uninstall")
+        || lower.contains("卸载")
+        || lower.contains("readme")
+        || lower.contains("read me")
+        || lower.contains("release notes")
+        || lower.contains("访问官网")
+        || lower.contains("官方网站")
+        || lower.contains("检查更新")
+        || lower.contains("check for updates")
+        || lower == "license"
+        || lower.ends_with(" license")
+}
+
+fn is_noise_exe_path(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+        return true;
+    };
+    let lower = stem.to_ascii_lowercase();
+    lower.starts_with("unins")
+        || lower.contains("uninstall")
+        || lower.contains("卸载")
+        || matches!(
+            lower.as_str(),
+            "msiexec"
+                | "setup"
+                | "install"
+                | "installer"
+                | "update"
+                | "updater"
+                | "squirrel"
+                | "maintenancetool"
+                | "crashhandler"
+                | "crashreporter"
+                | "elevate"
+                | "helper"
+        )
+}
+
+fn is_document_target(path: &str) -> bool {
+    let Some(ext) = Path::new(path).extension().and_then(OsStr::to_str) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt" | "pdf" | "chm" | "hlp" | "html" | "htm" | "md" | "rtf" | "doc" | "docx" | "log"
+    )
+}
+
+fn append_keyword(keywords: &mut String, entry_name: &str, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(entry_name.trim()) {
+        return;
+    }
+    let lower = trimmed.to_lowercase();
+    if keywords
+        .split_whitespace()
+        .any(|existing| existing.to_lowercase() == lower)
+    {
+        return;
+    }
+    if !keywords.is_empty() {
+        keywords.push(' ');
+    }
+    keywords.push_str(trimmed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_shortcut_file(
+    adapter: &WindowsAdapter,
+    path: &Path,
+    root_dir_str: &str,
+    source: &str,
+    id_prefix: &str,
+    allow_exe: bool,
+    now: i64,
+    icon_cache_dir: &Path,
+    results: &mut Vec<AppEntry>,
+    seen_names: &mut HashSet<String>,
+    target_index: &mut HashMap<String, usize>,
+) {
+    let ext = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "lnk" && ext != "url" && !(allow_exe && ext == "exe") {
+        return;
+    }
+    let name = match path.file_stem().and_then(OsStr::to_str) {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => return,
+    };
+    let lower = name.to_lowercase();
+    if is_noise_shortcut_name(&lower) {
+        return;
+    }
+    if ext == "exe" && is_noise_exe_path(path) {
+        return;
+    }
+
+    let target_path = if ext == "lnk" {
+        resolve_lnk_target(path)
+    } else if ext == "exe" {
+        Some(path.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    if let Some(ref target) = target_path {
+        if is_document_target(target) {
+            return;
+        }
+        let target_p = Path::new(target);
+        if target_p
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+            && is_noise_exe_path(target_p)
+        {
+            return;
+        }
+        // Skip dead shortcuts pointing to an explicit local drive path that no longer exists
+        if target.len() >= 3
+            && target.as_bytes()[1] == b':'
+            && !target.contains('%')
+            && !target_p.exists()
+        {
+            return;
+        }
+        if !is_generic_host_exe(target) {
+            let target_key = normalize_path_key(target);
+            if let Some(&existing_idx) = target_index.get(&target_key) {
+                let entry = &mut results[existing_idx];
+                append_keyword(&mut entry.keywords, &entry.name, &name);
+                return;
+            }
+        }
+    }
+
+    if !seen_names.insert(lower) {
+        return;
+    }
+
+    let mut keywords = String::new();
+    if let Some(ref target) = target_path {
+        if !is_generic_host_exe(target) {
+            if let Some(stem) = Path::new(target).file_stem().and_then(OsStr::to_str) {
+                append_keyword(&mut keywords, &name, stem);
+            }
+        }
+    }
+
+    let icon_path = adapter.extract_icon_to_png(path, icon_cache_dir);
+    let exec_path = path.to_string_lossy().to_string();
+    let idx = results.len();
+    if let Some(ref target) = target_path {
+        if !is_generic_host_exe(target) {
+            target_index.insert(normalize_path_key(target), idx);
+        }
+    }
+    results.push(AppEntry {
+        id: make_entry_id(id_prefix, &exec_path),
+        name,
+        keywords,
+        exec_path,
+        target_path,
+        args: None,
+        working_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
+        icon_path,
+        source: source.to_string(),
+        root_dir: Some(root_dir_str.to_string()),
+        hidden: false,
+        customized: false,
+        updated_at: now,
+    });
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+fn open_reg_key(root: HKEY, subkey: &str, sam: REG_SAM_FLAGS) -> Option<RegKeyGuard> {
+    let wide = to_wide_null(subkey);
+    let mut out = HKEY::default();
+    let status = unsafe { RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, sam, &mut out) };
+    if status.is_ok() {
+        Some(RegKeyGuard(out))
+    } else {
+        None
+    }
+}
+
+fn enum_reg_subkeys(hkey: HKEY) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    let mut buf = [0u16; 260];
+    loop {
+        let mut len = buf.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+                None,
+                windows::core::PWSTR::null(),
+                None,
+                None,
+            )
+        };
+        if status.is_err() {
+            break;
+        }
+        let s = String::from_utf16_lossy(&buf[..len as usize]);
+        if !s.is_empty() {
+            names.push(s);
+        }
+        index += 1;
+    }
+    names
+}
+
+fn read_reg_string(hkey: HKEY, value_name: Option<&str>) -> Option<String> {
+    let name_wide = value_name.map(to_wide_null);
+    let name_ptr = name_wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+    let mut val_type = REG_VALUE_TYPE(0);
+    let mut byte_len = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_err() || byte_len == 0 || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let mut buf = vec![0u8; byte_len as usize];
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let u16_slice: Vec<u16> = buf[..byte_len as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let nul_pos = u16_slice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_slice.len());
+    let raw = String::from_utf16_lossy(&u16_slice[..nul_pos]);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if val_type == REG_EXPAND_SZ || trimmed.contains('%') {
+        Some(expand_env_vars(trimmed))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn read_reg_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
+    let name_wide = to_wide_null(value_name);
+    let mut val_type = REG_VALUE_TYPE(0);
+    let mut data = [0u8; 4];
+    let mut byte_len = data.len() as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_wide.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(data.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_ok() && val_type == REG_DWORD && byte_len == 4 {
+        Some(u32::from_le_bytes(data))
+    } else {
+        None
+    }
+}
+
+fn registry_app_keys() -> [(&'static str, HKEY, &'static str, REG_SAM_FLAGS); 6] {
+    const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    const APP_PATHS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+    [
+        ("hklm64_uninst", HKEY_LOCAL_MACHINE, UNINSTALL, KEY_READ | KEY_WOW64_64KEY),
+        ("hklm32_uninst", HKEY_LOCAL_MACHINE, UNINSTALL, KEY_READ | KEY_WOW64_32KEY),
+        ("hkcu_uninst", HKEY_CURRENT_USER, UNINSTALL, KEY_READ),
+        ("hklm64_apppaths", HKEY_LOCAL_MACHINE, APP_PATHS, KEY_READ | KEY_WOW64_64KEY),
+        ("hklm32_apppaths", HKEY_LOCAL_MACHINE, APP_PATHS, KEY_READ | KEY_WOW64_32KEY),
+        ("hkcu_apppaths", HKEY_CURRENT_USER, APP_PATHS, KEY_READ),
+    ]
+}
+
+fn registry_key_fingerprint_token(
+    tag: &str,
+    root: HKEY,
+    subkey: &str,
+    sam: REG_SAM_FLAGS,
+) -> Option<String> {
+    let guard = open_reg_key(root, subkey, sam)?;
+    let mut subkeys = 0u32;
+    let mut last_write = FILETIME::default();
+    let status = unsafe {
+        RegQueryInfoKeyW(
+            guard.0,
+            windows::core::PWSTR::null(),
+            None,
+            None,
+            Some(&mut subkeys),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut last_write),
+        )
+    };
+    if status.is_ok() {
+        Some(format!(
+            "reg:{tag}|{subkeys}|{}:{}",
+            last_write.dwHighDateTime, last_write.dwLowDateTime
+        ))
+    } else {
+        None
+    }
+}
+
+fn clean_display_icon_exe(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_quotes = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        // Strip trailing ",0" / ",-101" icon resource index
+        match trimmed.rfind(',') {
+            Some(idx) if trimmed[idx + 1..].trim().parse::<i32>().is_ok() => &trimmed[..idx],
+            _ => trimmed,
+        }
+    };
+    let expanded = expand_env_vars(without_quotes.trim());
+    let path = PathBuf::from(&expanded);
+    if path
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false)
+        && path.is_file()
+        && !is_noise_exe_path(&path)
+        && !is_generic_host_exe(&expanded)
+    {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn find_exe_in_install_location(install_dir: &Path, display_name: &str) -> Option<PathBuf> {
+    if !install_dir.is_dir() {
+        return None;
+    }
+    let Ok(read_dir) = std::fs::read_dir(install_dir) else {
+        return None;
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in read_dir.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_exe = p
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe || is_noise_exe_path(&p) {
+            continue;
+        }
+        let p_str = p.to_string_lossy();
+        if is_generic_host_exe(&p_str) {
+            continue;
+        }
+        candidates.push(p);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates.remove(0));
+    }
+    let norm_display: String = display_name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let norm_folder: String = install_dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+
+    for c in &candidates {
+        let norm_stem: String = c
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(|ch| ch.to_lowercase())
+            .collect();
+        if !norm_stem.is_empty()
+            && (norm_stem == norm_display
+                || norm_display.starts_with(&norm_stem)
+                || norm_stem == norm_folder)
+        {
+            return Some(c.clone());
+        }
+    }
+    None
+}
+
+fn is_noise_uninstall_name(lower: &str) -> bool {
+    lower.contains("uninstall")
+        || lower.contains("卸载")
+        || lower.contains("redistributable")
+        || lower.contains("security update")
+        || lower.contains("hotfix")
+        || lower.starts_with("update for ")
+        || lower.starts_with("microsoft visual c++ ")
+        || lower.contains("language pack")
+        || lower.contains("语言包")
+}
+
+fn scan_registry_uninstall_apps(
+    adapter: &WindowsAdapter,
+    now: i64,
+    icon_cache_dir: &Path,
+    results: &mut Vec<AppEntry>,
+    seen_names: &mut HashSet<String>,
+    target_index: &mut HashMap<String, usize>,
+) {
+    const SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    let roots = [
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY),
+        (HKEY_CURRENT_USER, KEY_READ),
+    ];
+
+    for (root, sam) in roots {
+        let Some(parent) = open_reg_key(root, SUBKEY, sam) else {
+            continue;
+        };
+        for sub_name in enum_reg_subkeys(parent.0) {
+            let Some(child) = open_reg_key(parent.0, &sub_name, sam) else {
+                continue;
+            };
+            if read_reg_dword(child.0, "SystemComponent") == Some(1) {
+                continue;
+            }
+            if read_reg_string(child.0, Some("ParentKeyName")).is_some()
+                || read_reg_string(child.0, Some("ParentDisplayName")).is_some()
+            {
+                continue;
+            }
+            if let Some(rel) = read_reg_string(child.0, Some("ReleaseType")) {
+                let r_lower = rel.to_ascii_lowercase();
+                if r_lower.contains("update") || r_lower.contains("hotfix") {
+                    continue;
+                }
+            }
+            let Some(display_name) = read_reg_string(child.0, Some("DisplayName")) else {
+                continue;
+            };
+            let lower_name = display_name.to_lowercase();
+            if is_noise_uninstall_name(&lower_name) {
+                continue;
+            }
+
+            let exe_path = read_reg_string(child.0, Some("DisplayIcon"))
+                .and_then(|s| clean_display_icon_exe(&s))
+                .or_else(|| {
+                    read_reg_string(child.0, Some("InstallLocation"))
+                        .map(|s| PathBuf::from(s.trim_matches('"')))
+                        .and_then(|dir| find_exe_in_install_location(&dir, &display_name))
+                });
+            let Some(exe_path) = exe_path else {
+                continue;
+            };
+
+            let exe_str = exe_path.to_string_lossy().to_string();
+            let target_key = normalize_path_key(&exe_str);
+            if let Some(&existing_idx) = target_index.get(&target_key) {
+                let entry = &mut results[existing_idx];
+                append_keyword(&mut entry.keywords, &entry.name, &display_name);
+                continue;
+            }
+            if !seen_names.insert(lower_name) {
+                continue;
+            }
+
+            let mut keywords = String::new();
+            if let Some(stem) = exe_path.file_stem().and_then(OsStr::to_str) {
+                append_keyword(&mut keywords, &display_name, stem);
+            }
+
+            let root_dir = compute_top_level_dir(&exe_path);
+            let icon_path = adapter.extract_icon_to_png(&exe_path, icon_cache_dir);
+            let idx = results.len();
+            target_index.insert(target_key, idx);
+            results.push(AppEntry {
+                id: make_entry_id("reg", &exe_str),
+                name: display_name,
+                keywords,
+                exec_path: exe_str,
+                target_path: None,
+                args: None,
+                working_dir: exe_path.parent().map(|p| p.to_string_lossy().to_string()),
+                icon_path,
+                source: "registry".to_string(),
+                root_dir: Some(root_dir),
+                hidden: false,
+                customized: false,
+                updated_at: now,
+            });
+        }
+    }
+}
+
+fn scan_registry_app_paths(
+    adapter: &WindowsAdapter,
+    now: i64,
+    icon_cache_dir: &Path,
+    results: &mut Vec<AppEntry>,
+    seen_names: &mut HashSet<String>,
+    target_index: &mut HashMap<String, usize>,
+) {
+    const SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+    let roots = [
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY),
+        (HKEY_CURRENT_USER, KEY_READ),
+    ];
+
+    for (root, sam) in roots {
+        let Some(parent) = open_reg_key(root, SUBKEY, sam) else {
+            continue;
+        };
+        for sub_name in enum_reg_subkeys(parent.0) {
+            let Some(child) = open_reg_key(parent.0, &sub_name, sam) else {
+                continue;
+            };
+            let Some(raw_path) = read_reg_string(child.0, None) else {
+                continue;
+            };
+            let cleaned = raw_path.trim().trim_matches('"');
+            let exe_path = PathBuf::from(cleaned);
+            if !exe_path
+                .extension()
+                .and_then(OsStr::to_str)
+                .map(|e| e.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
+                || !exe_path.is_file()
+                || is_noise_exe_path(&exe_path)
+            {
+                continue;
+            }
+            let exe_str = exe_path.to_string_lossy().to_string();
+            if is_generic_host_exe(&exe_str) {
+                continue;
+            }
+
+            let alias_stem = Path::new(&sub_name)
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .unwrap_or(&sub_name)
+                .trim();
+
+            let target_key = normalize_path_key(&exe_str);
+            if let Some(&existing_idx) = target_index.get(&target_key) {
+                let entry = &mut results[existing_idx];
+                append_keyword(&mut entry.keywords, &entry.name, alias_stem);
+                continue;
+            }
+
+            let display_name = exe_path
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(alias_stem)
+                .to_string();
+            if !seen_names.insert(display_name.to_lowercase()) {
+                continue;
+            }
+
+            let mut keywords = String::new();
+            append_keyword(&mut keywords, &display_name, alias_stem);
+
+            let root_dir = compute_top_level_dir(&exe_path);
+            let icon_path = adapter.extract_icon_to_png(&exe_path, icon_cache_dir);
+            let idx = results.len();
+            target_index.insert(target_key, idx);
+            results.push(AppEntry {
+                id: make_entry_id("reg", &exe_str),
+                name: display_name,
+                keywords,
+                exec_path: exe_str,
+                target_path: None,
+                args: None,
+                working_dir: exe_path.parent().map(|p| p.to_string_lossy().to_string()),
+                icon_path,
+                source: "registry".to_string(),
+                root_dir: Some(root_dir),
+                hidden: false,
+                customized: false,
+                updated_at: now,
+            });
+        }
+    }
+}
+
+/// Computes the recognized top-level directory for an executable path (e.g. `C:\Program Files`,
+/// `%LOCALAPPDATA%\Programs`, `D:\Software`, or `D:\`).
+pub(crate) fn compute_top_level_dir(path: &Path) -> String {
+    let mut well_known: Vec<String> = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] {
+        if let Ok(v) = std::env::var(env_key) {
+            let trimmed = normalize_dir_display(Path::new(&v));
+            if !trimmed.is_empty() {
+                well_known.push(trimmed);
+            }
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let local_path = PathBuf::from(&local);
+        well_known.push(normalize_dir_display(&local_path.join("Programs")));
+        well_known.push(normalize_dir_display(&local_path));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        well_known.push(normalize_dir_display(Path::new(&roaming)));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        well_known.push(normalize_dir_display(&PathBuf::from(profile).join("scoop\\apps")));
+    }
+
+    // Match longest well-known prefix first so %LOCALAPPDATA%\Programs wins over %LOCALAPPDATA%
+    well_known.sort_by(|a, b| b.len().cmp(&a.len()));
+
+    let norm_target = normalize_path_key(&path.to_string_lossy());
+    for root in well_known {
+        let norm_root = normalize_path_key(&root);
+        if norm_target == norm_root
+            || (norm_target.starts_with(&norm_root)
+                && norm_target.as_bytes().get(norm_root.len()) == Some(&b'\\'))
+        {
+            return root;
+        }
+    }
+
+    // Generic fallback: <Drive>:\<TopFolder> for nested paths, or <Drive>:\ for drive root files
+    let parent = path.parent().unwrap_or(path);
+    let mut prefix = String::new();
+    let mut has_root = false;
+    let mut first_normal: Option<String> = None;
+    for comp in parent.components() {
+        match comp {
+            Component::Prefix(p) => prefix = p.as_os_str().to_string_lossy().to_string(),
+            Component::RootDir => has_root = true,
+            Component::Normal(n) => {
+                first_normal = Some(n.to_string_lossy().to_string());
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !prefix.is_empty() {
+        if let Some(first) = first_normal {
+            return format!("{prefix}\\{first}");
+        }
+        return if has_root { format!("{prefix}\\") } else { prefix };
+    }
+    normalize_dir_display(parent)
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -709,6 +1622,7 @@ fn scan_uwp_start_apps(
     now: i64,
     icon_cache_dir: &Path,
     seen_names: &mut HashSet<String>,
+    target_index: &HashMap<String, usize>,
 ) -> Result<Vec<AppEntry>, AppError> {
     let output = Command::new("powershell.exe")
         .args([
@@ -749,9 +1663,11 @@ fn scan_uwp_start_apps(
         if name.is_empty() || app_id.is_empty() {
             continue;
         }
-        // Only add UWP/Store entries (usually contain '!') or ones not already covered by .lnk
         let lower = name.to_lowercase();
-        if lower.contains("uninstall") || lower.contains("卸载") {
+        if is_noise_shortcut_name(&lower) {
+            continue;
+        }
+        if target_index.contains_key(&normalize_path_key(&app_id)) {
             continue;
         }
         if !seen_names.insert(lower) {
@@ -774,6 +1690,9 @@ fn scan_uwp_start_apps(
             working_dir: None,
             icon_path,
             source: "uwp".to_string(),
+            root_dir: Some("shell:AppsFolder".to_string()),
+            hidden: false,
+            customized: false,
             updated_at: now,
         });
     }
@@ -838,6 +1757,8 @@ mod tests {
         let _ = std::fs::create_dir_all(&cache);
         let entries = adapter.scan_system_apps(&cache).expect("scan_system_apps");
         let start_total = entries.iter().filter(|e| e.source == "start_menu").count();
+        let desktop_total = entries.iter().filter(|e| e.source == "desktop").count();
+        let registry_total = entries.iter().filter(|e| e.source == "registry").count();
         let start_with_icon = entries
             .iter()
             .filter(|e| e.source == "start_menu" && e.icon_path.is_some())
@@ -851,8 +1772,12 @@ mod tests {
             .iter()
             .filter(|e| e.source == "uwp" && e.icon_path.is_some())
             .count();
+        assert!(
+            entries.iter().all(|e| e.root_dir.as_deref().map(|s| !s.is_empty()).unwrap_or(false)),
+            "expected every scanned entry to have a recognized root_dir"
+        );
         eprintln!(
-            "start_menu: {start_with_icon}/{start_total} icons, {start_with_target}/{start_total} targets; uwp: {uwp_with_icon}/{uwp_total} icons"
+            "start_menu: {start_with_icon}/{start_total} icons, {start_with_target}/{start_total} targets; desktop: {desktop_total}; registry: {registry_total}; uwp: {uwp_with_icon}/{uwp_total} icons"
         );
         if start_total > 0 {
             assert!(start_with_icon > 0);
@@ -861,6 +1786,54 @@ mod tests {
             assert!(uwp_with_icon > 0, "expected UWP apps to have extracted icons");
         }
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn computes_top_level_dir_for_standard_and_custom_drive_paths() {
+        assert_eq!(
+            compute_top_level_dir(Path::new(r"D:\Software\Everything\Everything.exe")),
+            r"D:\Software"
+        );
+        assert_eq!(
+            compute_top_level_dir(Path::new(r"E:\StandaloneTool.exe")),
+            r"E:\"
+        );
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let sample = PathBuf::from(&pf).join(r"Git\git-bash.exe");
+            assert_eq!(
+                compute_top_level_dir(&sample).to_lowercase(),
+                normalize_dir_display(Path::new(&pf)).to_lowercase()
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_exe_from_display_icon_and_install_location() {
+        let dir = std::env::temp_dir().join(format!(
+            "xstarter_reg_parse_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let app_exe = dir.join("MyApp.exe");
+        let uninst_exe = dir.join("unins000.exe");
+        std::fs::write(&app_exe, b"MZ").expect("write app exe");
+        std::fs::write(&uninst_exe, b"MZ").expect("write unins exe");
+
+        let quoted = format!("\"{}\",0", app_exe.to_string_lossy());
+        assert_eq!(clean_display_icon_exe(&quoted), Some(app_exe.clone()));
+
+        let unquoted = format!("{}, -101", app_exe.to_string_lossy());
+        assert_eq!(clean_display_icon_exe(&unquoted), Some(app_exe.clone()));
+
+        let uninst_raw = format!("{},0", uninst_exe.to_string_lossy());
+        assert_eq!(clean_display_icon_exe(&uninst_raw), None);
+
+        assert_eq!(
+            find_exe_in_install_location(&dir, "MyApp 2.0"),
+            Some(app_exe.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

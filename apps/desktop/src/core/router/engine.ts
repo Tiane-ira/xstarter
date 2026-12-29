@@ -59,7 +59,8 @@ export function routeSearchQuery(params: RouteQueryParams): LauncherActionItem[]
       (p) => p.id === 'builtin.application' && p.state.enabled && p.supportedOnCurrentPlatform,
     );
     if (appPlugin && apps.length > 0) {
-      const recentApps = [...apps]
+      const recentApps = apps
+        .filter((app) => !app.hidden)
         .map((app) => {
           const stat = usageMap.get(`app:${app.id}`);
           const boost = stat ? computeFrecencyBoost(stat.launchCount, stat.lastUsedAt) : 0;

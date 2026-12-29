@@ -3,9 +3,11 @@ import { Copy, Image as ImageIcon, Pin, Settings2, Trash2, Type } from 'lucide-r
 import { ipc, type ClipboardItem } from '../../core/ipc/client';
 import type { BuiltinPluginViewProps } from '../../core/registry/types';
 import { ConfirmDialog, type ConfirmDialogRequest } from '../../components/ConfirmDialog';
+import { isImeComposingEvent } from '../../app/keyboard';
 import { ClipboardSettings } from './ClipboardSettings';
 
 type FilterTab = 'all' | 'text' | 'image' | 'pinned';
+const FILTER_TABS: readonly FilterTab[] = ['all', 'text', 'image', 'pinned'];
 
 export function ClipboardView({
   query,
@@ -31,6 +33,10 @@ export function ClipboardView({
     const list = await ipc.listClipboardItems(query, contentType, 200);
     setItems(list);
     setSelectedIdx((idx) => (list.length === 0 ? 0 : Math.min(idx, list.length - 1)));
+  }, [query, filter]);
+
+  useEffect(() => {
+    setSelectedIdx(0);
   }, [query, filter]);
 
   useEffect(() => {
@@ -93,7 +99,9 @@ export function ClipboardView({
   // Keyboard navigation inside clipboard panel (IME-safe)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (confirmReq || e.isComposing || e.keyCode === 229) return;
+      if (confirmReq || document.querySelector('dialog[open]') || isImeComposingEvent(e)) {
+        return;
+      }
       if (showSettings) {
         if (e.key === 'Escape') {
           if (document.querySelector('.hotkey-trigger.is-recording')) return;
@@ -101,16 +109,34 @@ export function ClipboardView({
           e.stopPropagation();
           setShowSettings(false);
           void loadItems();
+          setTimeout(() => document.querySelector<HTMLInputElement>('.search-input')?.focus(), 20);
         }
         return;
       }
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const onInteractiveControl = Boolean(
+        target?.closest('button:not(.clipboard-row), a, select, input:not(.search-input), textarea'),
+      );
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setSelectedIdx((prev) => (items.length ? (prev + 1) % items.length : 0));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         setSelectedIdx((prev) => (items.length ? (prev - 1 + items.length) % items.length : 0));
-      } else if (e.key === 'Enter' && activeItem) {
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        // Keep Left/Right free for caret movement when user has text in the search input
+        const active = document.activeElement;
+        const editingText =
+          (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) &&
+          active.value.length > 0;
+        if (editingText) return;
+        e.preventDefault();
+        const delta = e.key === 'ArrowRight' ? 1 : -1;
+        setFilter((curr) => {
+          const idx = FILTER_TABS.indexOf(curr);
+          return FILTER_TABS[(idx + delta + FILTER_TABS.length) % FILTER_TABS.length] ?? 'all';
+        });
+      } else if (e.key === 'Enter' && activeItem && !onInteractiveControl) {
         e.preventDefault();
         void handleSelectCopy(activeItem);
       }
@@ -238,6 +264,7 @@ export function ClipboardView({
                   aria-selected={idx === selectedIdx}
                   data-cb-idx={idx}
                   className={`clipboard-row ${idx === selectedIdx ? 'selected' : ''}`}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => setSelectedIdx(idx)}
                   onDoubleClick={() => void handleSelectCopy(item)}
                 >

@@ -362,15 +362,24 @@ impl PluginManager {
         if !source_dir.is_dir() {
             return Err(AppError::InvalidManifest("Selected path is not a directory".to_string()));
         }
-        let canonical = source_dir.canonicalize()?;
-        let manifest_path = canonical.join("manifest.json");
-        let manifest = load_and_validate_manifest(&manifest_path)?;
-        Self::check_manifest_compatibility(&manifest)?;
-
         let validated_url = match dev_url {
             Some(ref u) if !u.trim().is_empty() => Some(validate_dev_url(u)?),
             _ => None,
         };
+
+        let mut canonical = source_dir.canonicalize()?;
+        // If mounting a Vite/TS source folder without a devUrl, automatically prefer its built `dist/` folder
+        // when `dist/manifest.json` exists, avoiding a blank view from uncompiled `/src/main.tsx`.
+        if validated_url.is_none()
+            && canonical.join("package.json").is_file()
+            && canonical.join("dist").join("manifest.json").is_file()
+        {
+            canonical = canonical.join("dist").canonicalize()?;
+        }
+
+        let manifest_path = canonical.join("manifest.json");
+        let manifest = load_and_validate_manifest(&manifest_path)?;
+        Self::check_manifest_compatibility(&manifest)?;
 
         let mut mounts = self.read_dev_mounts();
         mounts.retain(|m| m.plugin_id != manifest.id);
@@ -747,6 +756,37 @@ mod tests {
 
         // Non-localhost dev URL must be rejected
         assert!(validate_dev_url("https://evil.example.com").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mount_dev_dir_prefers_built_dist_when_no_dev_url() {
+        let tmp = std::env::temp_dir().join(format!("xstarter_dist_dev_{}", uuid::Uuid::new_v4()));
+        let store = tmp.join("plugins");
+        let dev_src = tmp.join("my-plugin");
+        let dev_dist = dev_src.join("dist");
+        std::fs::create_dir_all(&dev_dist).unwrap();
+
+        let manifest_json = r#"{
+          "id": "com.test.autodist",
+          "name": "Auto Dist",
+          "version": "0.1.0",
+          "modes": ["view"],
+          "entry": { "view": "index.html" },
+          "permissions": []
+        }"#;
+        std::fs::write(dev_src.join("package.json"), "{}").unwrap();
+        std::fs::write(dev_src.join("manifest.json"), manifest_json).unwrap();
+        std::fs::write(dev_src.join("index.html"), "<script src='/src/main.tsx'></script>").unwrap();
+        std::fs::write(dev_dist.join("manifest.json"), manifest_json).unwrap();
+        std::fs::write(dev_dist.join("index.html"), "<h1>built</h1>").unwrap();
+
+        let mgr = PluginManager::new(store);
+        let mounted = mgr.mount_dev_dir(&dev_src, None).unwrap();
+        assert!(mounted.install_dir.ends_with("dist"));
+        let (bytes, _) = mgr.resolve_asset("com.test.autodist", "index.html").unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes), "<h1>built</h1>");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

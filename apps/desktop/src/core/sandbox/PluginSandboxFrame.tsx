@@ -3,6 +3,7 @@ import type {
   BridgeRequestMessage,
   BridgeResponseMessage,
   HostEventMessage,
+  PluginEscapeMessage,
   PluginManifest,
   PluginReadyMessage,
 } from '@xstarter/plugin-sdk';
@@ -17,6 +18,7 @@ interface PluginSandboxFrameProps {
   liveQuery: string;
   resolvedTheme: 'light' | 'dark';
   language: 'zh-CN' | 'en-US';
+  onRequestClose?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -42,6 +44,8 @@ const METHOD_PERMISSION_MAP: Record<string, string | null> = {
   'ui.hideWindow': null,
   'plugin.getConfig': null,
   'platform.getInfo': null,
+  'network.getInfo': 'network.read',
+  'network.fetch': 'network.fetch',
 };
 
 export function PluginSandboxFrame({
@@ -53,6 +57,7 @@ export function PluginSandboxFrame({
   liveQuery,
   resolvedTheme,
   language,
+  onRequestClose,
   onToast,
 }: PluginSandboxFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -102,8 +107,17 @@ export function PluginSandboxFrame({
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) {
         return;
       }
-      const data = event.data as BridgeRequestMessage | PluginReadyMessage | null;
+      const data = event.data as
+        | BridgeRequestMessage
+        | PluginReadyMessage
+        | PluginEscapeMessage
+        | null;
       if (!data || typeof data !== 'object') return;
+
+      if (data.channel === 'xstarter:plugin:escape') {
+        onRequestClose?.();
+        return;
+      }
 
       if (data.channel === 'xstarter:plugin:ready') {
         setReady(true);
@@ -155,7 +169,7 @@ export function PluginSandboxFrame({
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [manifest, initialQuery, triggerId, resolvedTheme, language, onToast]);
+  }, [manifest, initialQuery, triggerId, resolvedTheme, language, onRequestClose, onToast]);
 
   return (
     <div className="sandbox-frame-wrapper">

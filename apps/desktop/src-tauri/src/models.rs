@@ -177,7 +177,13 @@ pub struct AppEntry {
     pub args: Option<String>,
     pub working_dir: Option<String>,
     pub icon_path: Option<String>,
-    pub source: String, // "start_menu" | "uwp" | "custom_dir" | "manual"
+    pub source: String, // "start_menu" | "desktop" | "registry" | "uwp" | "custom_dir" | "manual"
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub customized: bool,
     pub updated_at: i64,
 }
 
@@ -189,6 +195,19 @@ pub struct ManualAppInput {
     pub exec_path: String,
     pub args: Option<String>,
     pub working_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAppEntryInput {
+    pub id: String,
+    pub name: String,
+    pub keywords: Option<String>,
+    pub exec_path: String,
+    pub args: Option<String>,
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

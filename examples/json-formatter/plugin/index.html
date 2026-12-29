@@ -210,6 +210,11 @@
         editor.addEventListener('input', () => {
           metaEl.textContent = editor.value.length + ' 字符';
         });
+        window.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
+            window.parent.postMessage({ channel: 'xstarter:plugin:escape' }, '*');
+          }
+        });
 
         // Handshake with xstarter host and load saved indent preference
         window.parent.postMessage({ channel: 'xstarter:plugin:ready' }, '*');

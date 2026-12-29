@@ -2,7 +2,9 @@ export type PluginPermission =
   | 'clipboard.read'
   | 'clipboard.write'
   | 'storage'
-  | 'shell.open';
+  | 'shell.open'
+  | 'network.read'
+  | 'network.fetch';
 
 export type PluginMode = 'inline' | 'view';
 
@@ -11,6 +13,51 @@ export type PluginPlatform = 'windows' | 'macos' | 'linux';
 export interface HostPlatformInfo {
   os: PluginPlatform | string;
   arch: string;
+}
+
+export interface NetworkIpv4Address {
+  address: string;
+  netmask: string | null;
+  prefixLength: number | null;
+}
+
+export interface NetworkIpv6Address {
+  address: string;
+  netmask: string | null;
+  prefixLength: number | null;
+  isLinkLocal: boolean;
+}
+
+export interface NetworkInterfaceInfo {
+  name: string;
+  mac: string | null;
+  isLoopback: boolean;
+  isVirtual: boolean;
+  ipv4: NetworkIpv4Address[];
+  ipv6: NetworkIpv6Address[];
+}
+
+export interface HostNetworkInfo {
+  hostname: string;
+  primaryIpv4: string | null;
+  primaryIpv6: string | null;
+  interfaces: NetworkInterfaceInfo[];
+}
+
+export interface NetworkFetchOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+}
+
+export interface NetworkFetchResponse {
+  status: number;
+  statusText: string;
+  ok: boolean;
+  url: string;
+  headers: Record<string, string>;
+  body: string;
 }
 
 export interface PluginEntry {
@@ -132,6 +179,10 @@ export interface PluginReadyMessage {
   channel: 'xstarter:plugin:ready';
 }
 
+export interface PluginEscapeMessage {
+  channel: 'xstarter:plugin:escape';
+}
+
 export interface XStarterSDK {
   clipboard: {
     readText(): Promise<string>;
@@ -153,6 +204,10 @@ export interface XStarterSDK {
   };
   platform: {
     getInfo(): Promise<HostPlatformInfo>;
+  };
+  network: {
+    getInfo(): Promise<HostNetworkInfo>;
+    fetch(url: string, options?: NetworkFetchOptions): Promise<NetworkFetchResponse>;
   };
   onTriggerInput(cb: (payload: TriggerInputPayload) => void): () => void;
   onQueryChange(cb: (query: string) => void): () => void;

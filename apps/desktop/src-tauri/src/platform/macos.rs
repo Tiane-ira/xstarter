@@ -70,6 +70,7 @@ impl PlatformAdapter for MacOsAdapter {
                         path,
                         icon_cache_dir,
                         "start_menu",
+                        Some(dir.to_string_lossy().to_string()),
                         now,
                         &mut seen_paths,
                         &mut seen_names,
@@ -90,6 +91,7 @@ impl PlatformAdapter for MacOsAdapter {
                 &finder,
                 icon_cache_dir,
                 "start_menu",
+                Some("/System/Library/CoreServices".to_string()),
                 now,
                 &mut seen_paths,
                 &mut seen_names,
@@ -129,6 +131,7 @@ impl PlatformAdapter for MacOsAdapter {
                     path,
                     icon_cache_dir,
                     "custom_dir",
+                    Some(dir.to_string_lossy().to_string()),
                     now,
                     &mut seen_paths,
                     &mut seen_names,
@@ -171,6 +174,9 @@ impl PlatformAdapter for MacOsAdapter {
                 working_dir: path.parent().map(|p| p.to_string_lossy().to_string()),
                 icon_path,
                 source: "custom_dir".to_string(),
+                root_dir: Some(dir.to_string_lossy().to_string()),
+                hidden: false,
+                customized: false,
                 updated_at: now,
             });
         }
@@ -414,6 +420,7 @@ fn build_app_bundle_entry(
     path: &Path,
     icon_cache_dir: &Path,
     source: &str,
+    root_dir: Option<String>,
     now: i64,
     seen_paths: &mut HashSet<String>,
     seen_names: &mut HashSet<String>,
@@ -474,6 +481,9 @@ fn build_app_bundle_entry(
         working_dir: None,
         icon_path,
         source: source.to_string(),
+        root_dir,
+        hidden: false,
+        customized: false,
         updated_at: now,
     })
 }

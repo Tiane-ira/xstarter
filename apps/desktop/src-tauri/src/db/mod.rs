@@ -78,9 +78,22 @@ impl Database {
                 working_dir TEXT,
                 icon_path TEXT,
                 source TEXT NOT NULL,
+                root_dir TEXT,
                 updated_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_app_source ON app_entries(source);
+
+            CREATE TABLE IF NOT EXISTS app_overrides (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                keywords TEXT NOT NULL DEFAULT '',
+                exec_path TEXT NOT NULL,
+                args TEXT,
+                working_dir TEXT,
+                icon_path TEXT,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS usage_stats (
                 item_key TEXT PRIMARY KEY,
@@ -90,17 +103,20 @@ impl Database {
             );
             ",
         )?;
-        // Lightweight schema migration for existing databases missing target_path
-        let has_target_path: bool = {
+        // Lightweight schema migrations for existing databases
+        let app_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(app_entries)")?;
             let cols = stmt
                 .query_map([], |row| row.get::<_, String>(1))?
                 .filter_map(|r| r.ok())
-                .collect::<Vec<_>>();
-            cols.iter().any(|c| c == "target_path")
+                .collect();
+            cols
         };
-        if !has_target_path {
+        if !app_cols.iter().any(|c| c == "target_path") {
             conn.execute("ALTER TABLE app_entries ADD COLUMN target_path TEXT", [])?;
+        }
+        if !app_cols.iter().any(|c| c == "root_dir") {
+            conn.execute("ALTER TABLE app_entries ADD COLUMN root_dir TEXT", [])?;
         }
         Ok(())
     }
@@ -435,8 +451,8 @@ impl Database {
         tx.execute("DELETE FROM app_entries WHERE source != 'manual'", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO app_entries (id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT OR REPLACE INTO app_entries (id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, root_dir, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             for entry in entries {
                 stmt.execute(params![
@@ -449,6 +465,7 @@ impl Database {
                     entry.working_dir,
                     entry.icon_path,
                     entry.source,
+                    entry.root_dir,
                     entry.updated_at
                 ])?;
             }
@@ -460,8 +477,8 @@ impl Database {
     pub fn upsert_manual_app(&self, entry: &AppEntry) -> Result<(), AppError> {
         let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
         conn.execute(
-            "INSERT OR REPLACE INTO app_entries (id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'manual', ?9)",
+            "INSERT OR REPLACE INTO app_entries (id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, root_dir, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'manual', ?9, ?10)",
             params![
                 entry.id,
                 entry.name,
@@ -471,6 +488,7 @@ impl Database {
                 entry.args,
                 entry.working_dir,
                 entry.icon_path,
+                entry.root_dir,
                 entry.updated_at
             ],
         )?;
@@ -483,13 +501,125 @@ impl Database {
             "DELETE FROM app_entries WHERE id = ?1 AND source = 'manual'",
             params![id],
         )?;
+        conn.execute("DELETE FROM app_overrides WHERE id = ?1", params![id])?;
         Ok(())
     }
 
-    pub fn list_apps(&self) -> Result<Vec<AppEntry>, AppError> {
+    pub fn get_raw_app(&self, id: &str) -> Result<Option<AppEntry>, AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, root_dir, updated_at
+                 FROM app_entries WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(AppEntry {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        keywords: row.get(2)?,
+                        exec_path: row.get(3)?,
+                        target_path: row.get(4)?,
+                        args: row.get(5)?,
+                        working_dir: row.get(6)?,
+                        icon_path: row.get(7)?,
+                        source: row.get(8)?,
+                        root_dir: row.get(9)?,
+                        hidden: false,
+                        customized: false,
+                        updated_at: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    pub fn get_app(&self, id: &str) -> Result<Option<AppEntry>, AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT
+                    a.id,
+                    COALESCE(o.name, a.name),
+                    COALESCE(o.keywords, a.keywords),
+                    COALESCE(o.exec_path, a.exec_path),
+                    a.target_path,
+                    CASE WHEN o.id IS NOT NULL THEN o.args ELSE a.args END,
+                    CASE WHEN o.id IS NOT NULL THEN o.working_dir ELSE a.working_dir END,
+                    COALESCE(o.icon_path, a.icon_path),
+                    a.source,
+                    a.root_dir,
+                    COALESCE(o.hidden, 0),
+                    CASE WHEN o.id IS NOT NULL THEN 1 ELSE 0 END,
+                    COALESCE(o.updated_at, a.updated_at)
+                 FROM app_entries a
+                 LEFT JOIN app_overrides o ON a.id = o.id
+                 WHERE a.id = ?1",
+                params![id],
+                |row| {
+                    Ok(AppEntry {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        keywords: row.get(2)?,
+                        exec_path: row.get(3)?,
+                        target_path: row.get(4)?,
+                        args: row.get(5)?,
+                        working_dir: row.get(6)?,
+                        icon_path: row.get(7)?,
+                        source: row.get(8)?,
+                        root_dir: row.get(9)?,
+                        hidden: row.get::<_, i64>(10)? != 0,
+                        customized: row.get::<_, i64>(11)? != 0,
+                        updated_at: row.get(12)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    pub fn upsert_app_override(
+        &self,
+        id: &str,
+        name: &str,
+        keywords: &str,
+        exec_path: &str,
+        args: Option<&str>,
+        working_dir: Option<&str>,
+        icon_path: Option<&str>,
+        hidden: bool,
+        updated_at: i64,
+    ) -> Result<(), AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_overrides (id, name, keywords, exec_path, args, working_dir, icon_path, hidden, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                name,
+                keywords,
+                exec_path,
+                args,
+                working_dir,
+                icon_path,
+                if hidden { 1 } else { 0 },
+                updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_app_override(&self, id: &str) -> Result<(), AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        conn.execute("DELETE FROM app_overrides WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Raw scanned & manual entries without user overrides, used for change detection during scans.
+    pub fn list_raw_apps(&self) -> Result<Vec<AppEntry>, AppError> {
         let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, updated_at
+            "SELECT id, name, keywords, exec_path, target_path, args, working_dir, icon_path, source, root_dir, updated_at
              FROM app_entries ORDER BY name COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -503,7 +633,55 @@ impl Database {
                 working_dir: row.get(6)?,
                 icon_path: row.get(7)?,
                 source: row.get(8)?,
-                updated_at: row.get(9)?,
+                root_dir: row.get(9)?,
+                hidden: false,
+                customized: false,
+                updated_at: row.get(10)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn list_apps(&self) -> Result<Vec<AppEntry>, AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                a.id,
+                COALESCE(o.name, a.name),
+                COALESCE(o.keywords, a.keywords),
+                COALESCE(o.exec_path, a.exec_path),
+                a.target_path,
+                CASE WHEN o.id IS NOT NULL THEN o.args ELSE a.args END,
+                CASE WHEN o.id IS NOT NULL THEN o.working_dir ELSE a.working_dir END,
+                COALESCE(o.icon_path, a.icon_path),
+                a.source,
+                a.root_dir,
+                COALESCE(o.hidden, 0),
+                CASE WHEN o.id IS NOT NULL THEN 1 ELSE 0 END,
+                COALESCE(o.updated_at, a.updated_at)
+             FROM app_entries a
+             LEFT JOIN app_overrides o ON a.id = o.id
+             ORDER BY COALESCE(o.name, a.name) COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AppEntry {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                keywords: row.get(2)?,
+                exec_path: row.get(3)?,
+                target_path: row.get(4)?,
+                args: row.get(5)?,
+                working_dir: row.get(6)?,
+                icon_path: row.get(7)?,
+                source: row.get(8)?,
+                root_dir: row.get(9)?,
+                hidden: row.get::<_, i64>(10)? != 0,
+                customized: row.get::<_, i64>(11)? != 0,
+                updated_at: row.get(12)?,
             })
         })?;
         let mut items = Vec::new();

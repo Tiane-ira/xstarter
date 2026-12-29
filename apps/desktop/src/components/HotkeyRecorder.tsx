@@ -132,8 +132,13 @@ export function HotkeyRecorder({
       setRecording(false);
       commit(combo);
     };
+    const onWindowBlur = () => setRecording(false);
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onWindowBlur);
+    };
   }, [recording, disabled, isZh, onChange, onError]);
 
   return (
@@ -156,6 +161,7 @@ export function HotkeyRecorder({
           onError?.(null);
           setRecording((v) => !v);
         }}
+        onBlur={() => setRecording(false)}
       >
         <Keyboard size={13} />
         <span>
